@@ -198,12 +198,24 @@ void OnInitPipeline(device*, pipeline_layout, uint32_t count, const pipeline_sub
     }
 }
 
-void OnBindPipelineCam(command_list* cl, pipeline_stage, pipeline pipe) {
-    NgxSeeList(cl);
-    if (!g_ready || !pipe.handle || pipe.handle != g_cameraPipe.load(std::memory_order_relaxed)) return;
+// A list wants the camera while cse029bbaa is its bound compute pipeline and no camera was read from it.
+void SetCamWanted(command_list* cl, bool want) {
     std::lock_guard<std::mutex> lock(g_camMutex);
+    if (!want) {
+        auto it = g_camLists.find(cl->get_native());
+        if (it != g_camLists.end() && it->second) it->second = false, --g_camWanted;
+        return;
+    }
     bool& w = g_camLists[cl->get_native()];
     if (!w) w = true, ++g_camWanted;
+}
+
+void OnBindPipelineCam(command_list* cl, pipeline_stage stages, pipeline pipe) {
+    NgxSeeList(cl);
+    if (!g_ready || !pipe.handle) return;
+    if (pipe.handle == g_cameraPipe.load(std::memory_order_relaxed)) SetCamWanted(cl, true);
+    else if (g_camWanted.load(std::memory_order_relaxed) > 0 && (stages & pipeline_stage::compute_shader) != 0)
+        SetCamWanted(cl, false);
 }
 
 void OnBindTablesCam(command_list* cl, shader_stage stages, pipeline_layout layout, uint32_t first, uint32_t count,
@@ -213,13 +225,11 @@ void OnBindTablesCam(command_list* cl, shader_stage stages, pipeline_layout layo
         std::lock_guard<std::mutex> lock(g_camMutex);
         auto it = g_camLists.find(cl->get_native());
         if (it == g_camLists.end() || !it->second) return;
-        it->second = false;
-        --g_camWanted;
     }
     Step("camera pass tables bound");
     device* dev = cl->get_device();
     descriptor_tracking* dt = dev->get_private_data<descriptor_tracking>();
-    if (!dt) return;
+    if (!dt) return Step("camera: no descriptor tracking");
     for (uint32_t i = 0; i < count; ++i) {
         if (!tables[i].handle) continue;
         const pipeline_layout_param p = dt->get_pipeline_layout_param(layout, first + i);
@@ -227,31 +237,53 @@ void OnBindTablesCam(command_list* cl, shader_stage stages, pipeline_layout layo
         for (uint32_t r = 0; r < p.descriptor_table.count; ++r) {
             const descriptor_range& range = p.descriptor_table.ranges[r];
             if (range.type != descriptor_type::constant_buffer) continue;
+            Step("camera: a CBV range");
             for (uint32_t k = 0; k < range.count && k < 16; ++k) {
                 descriptor_heap heap = {0};
                 uint32_t offset = 0;
                 dev->get_descriptor_heap_offset(tables[i], range.binding + k, 0, &heap, &offset);
                 const buffer_range b = dt->get_buffer_range(heap, offset);
-                if (!b.buffer.handle || !IsLiveUpload(b.buffer.handle)) continue;
+                if (!b.buffer.handle) {
+                    Step("camera: CBV without a buffer");
+                    continue;
+                }
+                if (!IsLiveUpload(b.buffer.handle)) {
+                    Step("camera: CBV buffer not a known upload buffer");
+                    continue;
+                }
                 const resource_desc d = dev->get_resource_desc(b.buffer);
-                if (d.type != resource_type::buffer || b.offset + kCameraBytes > d.buffer.size) continue;
+                if (d.type != resource_type::buffer || b.offset + kCameraBytes > d.buffer.size) {
+                    Step("camera: CBV too small");
+                    continue;
+                }
                 void* data = nullptr;
                 Step("camera buffer map");
                 if (!dev->map_buffer_region(b.buffer, b.offset, kCameraBytes, map_access::read_only, &data) || !data) continue;
                 Camera cam;
                 memcpy(cam.d, data, kCameraBytes);
                 dev->unmap_buffer_region(b.buffer);
-                if (!CameraLayout(cam.d)) continue;
+                if (!CameraLayout(cam.d)) {
+                    static int logged = 0;
+                    if (logged++ < 4)
+                        Log("camera: param %u b%u isn't the camera: [32] %.4f [37] %.4f [43] %.4f [31] %.4f [67] %.4f",
+                            first + i, range.dx_register_index + k, cam.d[kProj], cam.d[kProj + 5], cam.d[kProj + 11],
+                            cam.d[kRot + 15], cam.d[kPos + 3]);
+                    continue;
+                }
                 cam.present = g_presents;
                 ++g_cameraReads;
-                std::lock_guard<std::mutex> lock(g_camMutex);
-                g_cameras.push_back(cam);
-                if (g_cameras.size() > 8) g_cameras.erase(g_cameras.begin());
+                {
+                    std::lock_guard<std::mutex> lock(g_camMutex);
+                    g_cameras.push_back(cam);
+                    if (g_cameras.size() > 8) g_cameras.erase(g_cameras.begin());
+                }
+                SetCamWanted(cl, false);
                 if (!g_cameraLogged) {
                     g_cameraLogged = true;
-                    Log("frame generation: camera buffer found (table param %u, b%u): position %.2f %.2f %.2f, projection %.4f %.4f",
+                    Log("frame generation: camera buffer found (table param %u, b%u): position %.2f %.2f %.2f, projection %.4f %.4f, "
+                        "jitter %.6f %.6f",
                         first + i, range.dx_register_index + k, cam.d[kPos], cam.d[kPos + 1], cam.d[kPos + 2], cam.d[kProj],
-                        cam.d[kProj + 5]);
+                        cam.d[kProj + 5], cam.d[kProj + 8], cam.d[kProj + 9]);
                 }
                 return;
             }
@@ -1018,6 +1050,16 @@ void FrameGenOnDlss(command_list* cl, ID3D12Resource* depth, ID3D12Resource* mot
     if (!depth || !motion || !rw || !rh) return void(++g_tagWhy["no depth or motion"]);
     Camera cam;
     if (!FindCamera(jx, jy, rw, rh, &cam)) {
+        static int logged = 0;
+        if (logged++ < 3) {
+            std::string js;
+            {
+                std::lock_guard<std::mutex> lock(g_camMutex);
+                for (const Camera& c : g_cameras) js += Format(" %.6f,%.6f", c.d[kProj + 8], c.d[kProj + 9]);
+            }
+            Log("frame generation: no camera for DLSS jitter %.4f,%.4f px (clip %.6f,%.6f); cameras held:%s", jx, jy,
+                -2 * jx / rw, 2 * jy / rh, js.empty() ? " none" : js.c_str());
+        }
         Step("no camera for a DLSS call");
         return void(++g_tagWhy["no camera for this jitter"]);
     }
