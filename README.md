@@ -14,7 +14,7 @@ the game's own DLSS. Story mode only.
 Needs Visual Studio 2022+ with the C++ x64 tools. Installs `RDR2FG.addon64` next to `RDR2.exe`, plus ReShade
 (with add-on support) as `dxgi.dll` and a starter `ReShade.ini` when the folder has none.
 
-In game: Home opens ReShade, the RDR2FG tab shows what was seen. F10 writes `RDR2FG-frame-N.txt`.
+In game: F1 opens ReShade, the RDR2FG tab shows what was seen. F10 writes `RDR2FG-frame-N.txt`.
 The log is `RDR2FG.log` next to `RDR2.exe`.
 
 Credits: GreatDanish.

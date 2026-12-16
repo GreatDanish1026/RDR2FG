@@ -61,12 +61,12 @@ if ($Install) {
             "PresetPath=.\ReShadePreset.ini",
             "",
             "[INPUT]",
-            "KeyOverlay=36,0,0,0",
+            "KeyOverlay=112,0,0,0",
             "",
             "[RDR2FG]",
             "HookExe=0"
         )
         Set-Content -Path "$GameBin\ReShade.ini" -Value $ini -Encoding ascii
-        Write-Host "Wrote a starter ReShade.ini (overlay on Home)"
+        Write-Host "Wrote a starter ReShade.ini (overlay on F1)"
     }
 }
