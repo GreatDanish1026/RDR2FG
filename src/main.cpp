@@ -377,6 +377,7 @@ void OnExecute(command_queue* q, command_list* cl) {
 }
 
 void OnBarrier(command_list* cl, uint32_t count, const resource* res, const resource_usage* from, const resource_usage* to) {
+    rd::NgxSeeList(cl);
     if (!Recording()) return;
     device* dev = cl->get_device();
     for (uint32_t i = 0; i < count; ++i)
@@ -399,6 +400,7 @@ void OnBindPipeline(command_list* cl, pipeline_stage stages, pipeline pipe) {
 }
 
 bool OnDispatch(command_list* cl, uint32_t x, uint32_t y, uint32_t z) {
+    rd::NgxSeeList(cl);
     if (!Recording()) return false;
     std::string pipe;
     {
@@ -810,11 +812,18 @@ void OnPresent(command_queue*, swapchain* sc, const rect*, const rect*, uint32_t
 // ---------------------------------------------------------------- overlay
 
 void DrawOverlay(effect_runtime*) {
-    ImGui::TextDisabled(RD_PRODUCT " " RD_VERSION " (probe: logs only, no frame generation yet)");
+    ImGui::TextDisabled(RD_PRODUCT " " RD_VERSION);
+    bool warn = false;
+    const std::string fg = rd::FrameGenHeadline(&warn);
+    if (warn) ImGui::TextColored(ImVec4(1.0f, 0.7f, 0.3f, 1.0f), "%s", fg.c_str());
+    else ImGui::TextUnformatted(fg.c_str());
     ImGui::TextUnformatted(rd::NgxHeadline().c_str());
     ImGui::Spacing();
-    if (ImGui::CollapsingHeader("Game DLSS", ImGuiTreeNodeFlags_DefaultOpen)) rd::DrawNgxStatus();
-    if (ImGui::CollapsingHeader("Swapchain", ImGuiTreeNodeFlags_DefaultOpen)) {
+    rd::DrawFrameGenSettings();
+    ImGui::Spacing();
+    if (ImGui::CollapsingHeader("Frame generation status", ImGuiTreeNodeFlags_DefaultOpen)) rd::DrawFrameGenStatus();
+    if (ImGui::CollapsingHeader("Game DLSS")) rd::DrawNgxStatus();
+    if (ImGui::CollapsingHeader("Swapchain")) {
         std::lock_guard<std::mutex> lock(g_scMutex);
         ImGui::TextWrapped("%s", g_swapInfo.c_str());
     }
@@ -830,6 +839,8 @@ void DrawOverlay(effect_runtime*) {
 }  // namespace
 
 namespace rd {
+
+bool IsLiveUpload(uint64_t buffer) { return LiveUpload(resource{buffer}); }
 
 void Log(const char* fmt, ...) {
     va_list ap;
@@ -880,6 +891,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
             reshade::register_event<reshade::addon_event::init_resource>(&OnInitResource);
             reshade::register_event<reshade::addon_event::destroy_resource>(&OnDestroyResource);
             reshade::register_event<reshade::addon_event::bind_descriptor_tables>(&OnBindTables);
+            rd::RegisterFrameGen();
             reshade::register_event<reshade::addon_event::init_device>(&OnInitDevice);
             reshade::register_event<reshade::addon_event::init_swapchain>(&OnInitSwapchain);
             reshade::register_event<reshade::addon_event::init_pipeline>(&OnInitPipeline);
@@ -905,6 +917,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
             reshade::register_overlay(RD_PRODUCT, &DrawOverlay);
             break;
         case DLL_PROCESS_DETACH:
+            rd::UnregisterFrameGen();
             rd::RemoveNgxHooks();
             descriptor_tracking::unregister_events();
             reshade::unregister_addon(module);

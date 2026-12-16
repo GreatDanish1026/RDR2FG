@@ -6,6 +6,8 @@
 #include <string>
 #include <vector>
 
+struct ID3D12Resource;
+
 namespace reshade::api {
 struct device;
 struct command_list;
@@ -46,5 +48,21 @@ struct Jitter {
     uint32_t w, h;
 };
 std::vector<Jitter> NgxRecentJitters();  // the last 8 DLSS calls' jitter
+// From ReShade's command list events: while the game's DLSS call runs on this thread, remembers the
+// command list it records into (the game passes ReShade's proxy to NGX, not ReShade's handle).
+void NgxSeeList(reshade::api::command_list* cl);
+
+// main.cpp: whether <buffer> is an upload-heap buffer alive now (safe to read).
+bool IsLiveUpload(uint64_t buffer);
+
+// framegen.cpp
+void RegisterFrameGen();
+void UnregisterFrameGen();
+// Right after the game's DLSS call: its depth and motion vectors, render size, jitter (pixels).
+void FrameGenOnDlss(reshade::api::command_list* cl, ID3D12Resource* depth, ID3D12Resource* motion, uint32_t rw, uint32_t rh,
+                    float jx, float jy, bool reset);
+std::string FrameGenHeadline(bool* warn);
+void DrawFrameGenSettings();
+void DrawFrameGenStatus();
 
 }  // namespace rd

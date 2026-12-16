@@ -1,0 +1,982 @@
+// DLSS Frame Generation for Red Dead Redemption 2 through NVIDIA Streamline 2.14.16 (manual hooking),
+// ported from CallistoDLSS's framegen.cpp (DLSS-G only: no FSR, no HDR wrapper, no HUD mask).
+//
+// Swapchain: when a D3D12 device is created, the system DXGI factory's CreateSwapChain /
+// CreateSwapChainForHwnd are hooked. When the game creates its swapchain, Streamline is loaded from
+// streamline\ next to RDR2.exe (signature checked) for that queue's device, and the game gets
+// Streamline's proxy swapchain. Its Present is hooked: each game frame ends there (Reflex latency
+// markers, frame tokens, frame generation on or off). RDR2's swapchain is HDR10 (rgb10a2, ST.2084)
+// in HDR, which DLSS-G takes as is.
+//
+// Inputs, per frame, from the game's own DLSS call (ngx.cpp calls FrameGenOnDlss right after it):
+// - depth and motion vectors: the game's textures, as given to DLSS. After the DLSS call the game
+//   leaves both in the shader-resource state until the next frame (docs/FINDINGS.md), so they're
+//   tagged as they are (valid until the Present), no copies.
+// - camera: RAGE's per-pass camera buffer, read when cse029bbaa (an early compute pass) binds it,
+//   kept by its jitter, and matched to the DLSS call by that call's jitter (the game records frames
+//   ahead, so the buffer read last is usually for a later frame).
+// They're handed to Streamline when the command list holding the DLSS call is submitted: lists are
+// submitted in the order frames are presented, so they belong to the frame the next Present shows.
+//
+// The game's own Reflex must be off (system.xml ReflexSettings): Streamline runs Reflex itself.
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+#include <d3d12.h>
+#include <dxgi1_6.h>
+#include <intrin.h>
+#include <shlobj.h>
+
+#define ImTextureID ImU64
+#include <imgui.h>
+#include <reshade.hpp>
+
+#include <sl.h>
+#include <sl_consts.h>
+#include <sl_dlss_g.h>
+#include <sl_pcl.h>
+#include <sl_reflex.h>
+#include <sl_security.h>
+
+#include <atomic>
+#include <cmath>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "common.hpp"
+#include "version.h"
+#include "../third_party/reshade/utils/descriptor_tracking.hpp"
+
+using namespace reshade::api;
+
+namespace rd {
+namespace {
+
+constexpr const char* kProjectId = "3c9b7e41-8a2d-4f60-b5e8-1d7a6c2f9e03";
+const ImVec4 kWarn(1.0f, 0.7f, 0.3f, 1.0f);
+
+// The compute pass whose camera buffer is read (the first one in the frame to bind it).
+constexpr uint32_t kCameraPass = 0xe029bbaa;
+// Camera buffer layout (docs/FINDINGS.md), in floats.
+constexpr int kRot = 16, kProj = 32, kPos = 64;
+constexpr size_t kCameraBytes = 512;
+
+enum Mode : int { kOff, k2x, k3x, k4x, kDynamic, kModeCount };
+const char* const kModeNames[kModeCount] = {"Off", "2x", "3x", "4x", "Dynamic"};
+
+struct Settings {
+    int mode = kOff;
+    bool enabled = false;  // mode != kOff at launch (Streamline is only loaded then)
+    float separation = 40;  // sl::Constants::minRelativeLinearDepthObjectSeparation
+} g_set;
+
+uint32_t g_maxFrames = 1;
+bool g_dynamicSupported = false, g_capsKnown = false;
+int g_appliedMode = -1;
+
+struct SlApi {
+    HMODULE mod = nullptr;
+    PFun_slInit* init = nullptr;
+    PFun_slShutdown* shutdown = nullptr;
+    PFun_slIsFeatureSupported* isFeatureSupported = nullptr;
+    PFun_slSetTagForFrame* setTagForFrame = nullptr;
+    PFun_slSetConstants* setConstants = nullptr;
+    PFun_slGetFeatureFunction* getFeatureFunction = nullptr;
+    PFun_slGetNewFrameToken* getNewFrameToken = nullptr;
+    PFun_slSetD3DDevice* setD3DDevice = nullptr;
+    PFun_slUpgradeInterface* upgradeInterface = nullptr;
+    PFun_slDLSSGSetOptions* dlssgSetOptions = nullptr;
+    PFun_slDLSSGGetState* dlssgGetState = nullptr;
+    PFun_slReflexSetOptions* reflexSetOptions = nullptr;
+    PFun_slReflexGetState* reflexGetState = nullptr;
+    PFun_slReflexSleep* reflexSleep = nullptr;
+    PFun_slPCLSetMarker* pclSetMarker = nullptr;
+} g_sl;
+
+// Recursive: Streamline calls made under it come back into this add-on through ReShade's events on
+// the same thread (CallistoDLSS 0.6.0 aborted at exit with a plain mutex).
+std::recursive_mutex g_mutex;
+bool g_initTried = false, g_ready = false;
+std::atomic<bool> g_upgraded{false};
+std::string g_status = "off";
+bool g_slSwapchainFailed = false;
+
+sl::FrameToken* g_token = nullptr;
+uint32_t g_frame = 0;
+struct Tagged {
+    uint32_t last = UINT32_MAX, previous = UINT32_MAX;
+    bool Has(uint32_t frame) const { return last == frame || previous == frame; }
+    void Set(uint32_t frame) { previous = last, last = frame; }
+} g_inputs;
+
+struct PendingInputs {
+    sl::Constants constants{};
+    ID3D12Resource* depth = nullptr;
+    ID3D12Resource* motion = nullptr;
+    uint32_t rw = 0, rh = 0;
+};
+std::map<uint64_t, PendingInputs> g_pending;  // by native command list
+
+uint32_t g_bbWidth = 0, g_bbHeight = 0;
+format g_bbFormat = format::unknown;
+
+bool g_fgOn = false;
+std::atomic<uint64_t> g_presents{0}, g_tagged{0};
+std::map<std::string, uint32_t> g_tagWhy;
+uint32_t g_missingHistory = ~0u, g_untagged = 0, g_pauseLogs = 0;
+bool g_inputsSteady = false;
+sl::DLSSGState g_state{};
+bool g_gameReflexOn = false;  // system.xml says the game's own Reflex is on
+
+// Frame generation pauses when 4 of the last 16 presents had no inputs and resumes after 8 in a row
+// with them (CallistoDLSS 1.0.2).
+bool InputsSteady(bool has) {
+    g_untagged = has ? 0 : g_untagged + 1;
+    g_missingHistory = (g_missingHistory << 1) | (has ? 0u : 1u);
+    const uint32_t missing16 = static_cast<uint32_t>(__popcnt(g_missingHistory & 0xffffu));
+    if (g_inputsSteady && missing16 >= 4) {
+        g_inputsSteady = false;
+        if (g_pauseLogs++ < 20)
+            Log("frame generation: %u of the last 16 presents without inputs: paused until 8 in a row have them", missing16);
+    } else if (!g_inputsSteady && (g_missingHistory & 0xffu) == 0) {
+        g_inputsSteady = true;
+        g_missingHistory = 0;
+        if (g_pauseLogs < 20) Log("frame generation: inputs steady, running");
+    }
+    return g_inputsSteady;
+}
+
+// ---------------------------------------------------------------- camera
+
+struct Camera {
+    float d[kCameraBytes / 4];
+    uint64_t present;  // g_presents when read
+};
+std::mutex g_camMutex;
+std::vector<Camera> g_cameras;  // the last few, newest last
+std::atomic<uint64_t> g_cameraPipe{0};  // pipeline handle of kCameraPass
+std::atomic<int> g_camWanted{0};        // lists that bound kCameraPass and haven't read the buffer yet
+std::map<uint64_t, bool> g_camLists;    // native list -> kCameraPass bound (g_camMutex)
+std::atomic<uint64_t> g_cameraReads{0};
+bool g_cameraLogged = false;
+
+bool CameraLayout(const float* d) {
+    return d[kProj] > 0.1f && d[kProj + 5] > 0.1f && d[kProj + 11] == -1.0f && d[kProj + 1] == 0 && d[kProj + 2] == 0 &&
+           d[kProj + 4] == 0 && d[kRot + 15] == 1.0f && d[kPos + 3] == 1.0f;
+}
+
+uint32_t Fnv(const void* data, size_t n) {
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 16777619u;
+    return h;
+}
+
+void OnInitPipeline(device*, pipeline_layout, uint32_t count, const pipeline_subobject* so, pipeline pipe) {
+    for (uint32_t i = 0; i < count; ++i) {
+        if (so[i].type != pipeline_subobject_type::compute_shader || !so[i].data) continue;
+        const shader_desc& s = *static_cast<const shader_desc*>(so[i].data);
+        if (s.code && Fnv(s.code, s.code_size) == kCameraPass) {
+            g_cameraPipe = pipe.handle;
+            Log("frame generation: camera pass cs%08x loaded", kCameraPass);
+        }
+    }
+}
+
+void OnBindPipelineCam(command_list* cl, pipeline_stage, pipeline pipe) {
+    NgxSeeList(cl);
+    if (!g_ready || !pipe.handle || pipe.handle != g_cameraPipe.load(std::memory_order_relaxed)) return;
+    std::lock_guard<std::mutex> lock(g_camMutex);
+    bool& w = g_camLists[cl->get_native()];
+    if (!w) w = true, ++g_camWanted;
+}
+
+void OnBindTablesCam(command_list* cl, shader_stage stages, pipeline_layout layout, uint32_t first, uint32_t count,
+                     const descriptor_table* tables, uint32_t, const uint32_t*) {
+    if (g_camWanted.load(std::memory_order_relaxed) == 0 || (stages & shader_stage::compute) == 0) return;
+    {
+        std::lock_guard<std::mutex> lock(g_camMutex);
+        auto it = g_camLists.find(cl->get_native());
+        if (it == g_camLists.end() || !it->second) return;
+        it->second = false;
+        --g_camWanted;
+    }
+    device* dev = cl->get_device();
+    descriptor_tracking* dt = dev->get_private_data<descriptor_tracking>();
+    if (!dt) return;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!tables[i].handle) continue;
+        const pipeline_layout_param p = dt->get_pipeline_layout_param(layout, first + i);
+        if (p.type != pipeline_layout_param_type::descriptor_table || !p.descriptor_table.ranges) continue;
+        for (uint32_t r = 0; r < p.descriptor_table.count; ++r) {
+            const descriptor_range& range = p.descriptor_table.ranges[r];
+            if (range.type != descriptor_type::constant_buffer) continue;
+            for (uint32_t k = 0; k < range.count && k < 16; ++k) {
+                descriptor_heap heap = {0};
+                uint32_t offset = 0;
+                dev->get_descriptor_heap_offset(tables[i], range.binding + k, 0, &heap, &offset);
+                const buffer_range b = dt->get_buffer_range(heap, offset);
+                if (!b.buffer.handle || !IsLiveUpload(b.buffer.handle)) continue;
+                const resource_desc d = dev->get_resource_desc(b.buffer);
+                if (d.type != resource_type::buffer || b.offset + kCameraBytes > d.buffer.size) continue;
+                void* data = nullptr;
+                if (!dev->map_buffer_region(b.buffer, b.offset, kCameraBytes, map_access::read_only, &data) || !data) continue;
+                Camera cam;
+                memcpy(cam.d, data, kCameraBytes);
+                dev->unmap_buffer_region(b.buffer);
+                if (!CameraLayout(cam.d)) continue;
+                cam.present = g_presents;
+                ++g_cameraReads;
+                std::lock_guard<std::mutex> lock(g_camMutex);
+                g_cameras.push_back(cam);
+                if (g_cameras.size() > 8) g_cameras.erase(g_cameras.begin());
+                if (!g_cameraLogged) {
+                    g_cameraLogged = true;
+                    Log("frame generation: camera buffer found (table param %u, b%u): position %.2f %.2f %.2f, projection %.4f %.4f",
+                        first + i, range.dx_register_index + k, cam.d[kPos], cam.d[kPos + 1], cam.d[kPos + 2], cam.d[kProj],
+                        cam.d[kProj + 5]);
+                }
+                return;
+            }
+        }
+    }
+}
+
+// The camera whose projection carries this DLSS call's jitter (clip x = -2 jx / w, y = +2 jy / h).
+bool FindCamera(float jx, float jy, uint32_t w, uint32_t h, Camera* out) {
+    const float cx = -2 * jx / w, cy = 2 * jy / h;
+    std::lock_guard<std::mutex> lock(g_camMutex);
+    for (size_t i = g_cameras.size(); i-- > 0;) {
+        const float* d = g_cameras[i].d;
+        if (std::fabs(d[kProj + 8] - cx) <= 1e-6f + std::fabs(cx) * 1e-3f && std::fabs(d[kProj + 9] - cy) <= 1e-6f + std::fabs(cy) * 1e-3f) {
+            *out = g_cameras[i];
+            return true;
+        }
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------- matrices (row-major, row vector * matrix)
+
+void Mul(const double* a, const double* b, double* o) {
+    for (int r = 0; r < 4; ++r)
+        for (int c = 0; c < 4; ++c) {
+            double s = 0;
+            for (int k = 0; k < 4; ++k) s += a[r * 4 + k] * b[k * 4 + c];
+            o[r * 4 + c] = s;
+        }
+}
+
+bool Inv(const double* m, double* out) {
+    double inv[16];
+    inv[0] = m[5] * m[10] * m[15] - m[5] * m[11] * m[14] - m[9] * m[6] * m[15] + m[9] * m[7] * m[14] + m[13] * m[6] * m[11] - m[13] * m[7] * m[10];
+    inv[4] = -m[4] * m[10] * m[15] + m[4] * m[11] * m[14] + m[8] * m[6] * m[15] - m[8] * m[7] * m[14] - m[12] * m[6] * m[11] + m[12] * m[7] * m[10];
+    inv[8] = m[4] * m[9] * m[15] - m[4] * m[11] * m[13] - m[8] * m[5] * m[15] + m[8] * m[7] * m[13] + m[12] * m[5] * m[11] - m[12] * m[7] * m[9];
+    inv[12] = -m[4] * m[9] * m[14] + m[4] * m[10] * m[13] + m[8] * m[5] * m[14] - m[8] * m[6] * m[13] - m[12] * m[5] * m[10] + m[12] * m[6] * m[9];
+    inv[1] = -m[1] * m[10] * m[15] + m[1] * m[11] * m[14] + m[9] * m[2] * m[15] - m[9] * m[3] * m[14] - m[13] * m[2] * m[11] + m[13] * m[3] * m[10];
+    inv[5] = m[0] * m[10] * m[15] - m[0] * m[11] * m[14] - m[8] * m[2] * m[15] + m[8] * m[3] * m[14] + m[12] * m[2] * m[11] - m[12] * m[3] * m[10];
+    inv[9] = -m[0] * m[9] * m[15] + m[0] * m[11] * m[13] + m[8] * m[1] * m[15] - m[8] * m[3] * m[13] - m[12] * m[1] * m[11] + m[12] * m[3] * m[9];
+    inv[13] = m[0] * m[9] * m[14] - m[0] * m[10] * m[13] - m[8] * m[1] * m[14] + m[8] * m[2] * m[13] + m[12] * m[1] * m[10] - m[12] * m[2] * m[9];
+    inv[2] = m[1] * m[6] * m[15] - m[1] * m[7] * m[14] - m[5] * m[2] * m[15] + m[5] * m[3] * m[14] + m[13] * m[2] * m[7] - m[13] * m[3] * m[6];
+    inv[6] = -m[0] * m[6] * m[15] + m[0] * m[7] * m[14] + m[4] * m[2] * m[15] - m[4] * m[3] * m[14] - m[12] * m[2] * m[7] + m[12] * m[3] * m[6];
+    inv[10] = m[0] * m[5] * m[15] - m[0] * m[7] * m[13] - m[4] * m[1] * m[15] + m[4] * m[3] * m[13] + m[12] * m[1] * m[7] - m[12] * m[3] * m[5];
+    inv[14] = -m[0] * m[5] * m[14] + m[0] * m[6] * m[13] + m[4] * m[1] * m[14] - m[4] * m[2] * m[13] - m[12] * m[1] * m[6] + m[12] * m[2] * m[5];
+    inv[3] = -m[1] * m[6] * m[11] + m[1] * m[7] * m[10] + m[5] * m[2] * m[11] - m[5] * m[3] * m[10] - m[9] * m[2] * m[7] + m[9] * m[3] * m[6];
+    inv[7] = m[0] * m[6] * m[11] - m[0] * m[7] * m[10] - m[4] * m[2] * m[11] + m[4] * m[3] * m[10] + m[8] * m[2] * m[7] - m[8] * m[3] * m[6];
+    inv[11] = -m[0] * m[5] * m[11] + m[0] * m[7] * m[9] + m[4] * m[1] * m[11] - m[4] * m[3] * m[9] - m[8] * m[1] * m[7] + m[8] * m[3] * m[5];
+    inv[15] = m[0] * m[5] * m[10] - m[0] * m[6] * m[9] - m[4] * m[1] * m[10] + m[4] * m[2] * m[9] + m[8] * m[1] * m[6] - m[8] * m[2] * m[5];
+    const double det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12];
+    if (det == 0 || !std::isfinite(det)) return false;
+    for (int i = 0; i < 16; ++i) out[i] = inv[i] / det;
+    return true;
+}
+
+void ToSl(sl::float4x4& d, const double* s) {
+    for (uint32_t r = 0; r < 4; ++r)
+        d.setRow(r, sl::float4(static_cast<float>(s[r * 4]), static_cast<float>(s[r * 4 + 1]), static_cast<float>(s[r * 4 + 2]),
+                               static_cast<float>(s[r * 4 + 3])));
+}
+
+// Unjittered projection and the view rotation of a camera buffer, as doubles.
+void Projection(const float* d, double* p) {
+    for (int i = 0; i < 16; ++i) p[i] = d[kProj + i];
+    p[8] = p[9] = 0;  // the jitter
+}
+void Rotation(const float* d, double* r) {
+    for (int i = 0; i < 16; ++i) r[i] = d[kRot + i];
+}
+
+Camera g_prevCam{};
+bool g_havePrev = false;
+
+// Streamline's camera constants for <cur> (and the previous frame's camera).
+bool BuildConstants(const Camera& cur, float jx, float jy, uint32_t rw, uint32_t rh, bool reset, sl::Constants& c) {
+    double P[16], R[16], iP[16], iR[16], VPc[16], iVPc[16];
+    Projection(cur.d, P);
+    Rotation(cur.d, R);
+    Mul(R, P, VPc);  // camera-relative view-projection: world - camera position -> clip
+    if (!Inv(P, iP) || !Inv(R, iR) || !Inv(VPc, iVPc)) return false;
+    // Previous frame: translate by (current - previous) camera position, then its view-projection.
+    const Camera& prev = g_havePrev && !reset ? g_prevCam : cur;
+    double Pp[16], Rp[16], T[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, TR[16], VPp[16], c2p[16], p2c[16];
+    Projection(prev.d, Pp);
+    Rotation(prev.d, Rp);
+    T[12] = static_cast<double>(cur.d[kPos]) - prev.d[kPos];
+    T[13] = static_cast<double>(cur.d[kPos + 1]) - prev.d[kPos + 1];
+    T[14] = static_cast<double>(cur.d[kPos + 2]) - prev.d[kPos + 2];
+    Mul(T, Rp, TR);
+    Mul(TR, Pp, VPp);
+    Mul(iVPc, VPp, c2p);
+    if (!Inv(c2p, p2c)) return false;
+    const double I[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    ToSl(c.cameraViewToClip, P);
+    ToSl(c.clipToCameraView, iP);
+    ToSl(c.clipToLensClip, I);
+    ToSl(c.clipToPrevClip, c2p);
+    ToSl(c.prevClipToClip, p2c);
+    c.jitterOffset = sl::float2(jx, jy);
+    c.mvecScale = sl::float2(1.0f / rw, 1.0f / rh);  // the game's motion vectors are in render pixels
+    c.cameraPinholeOffset = sl::float2(0, 0);
+    c.cameraPos = sl::float3(cur.d[kPos], cur.d[kPos + 1], cur.d[kPos + 2]);
+    // View axes in world space: the columns of the view rotation (view x right, y up, looking down -z).
+    c.cameraRight = sl::float3(cur.d[kRot + 0], cur.d[kRot + 4], cur.d[kRot + 8]);
+    c.cameraUp = sl::float3(cur.d[kRot + 1], cur.d[kRot + 5], cur.d[kRot + 9]);
+    c.cameraFwd = sl::float3(-cur.d[kRot + 2], -cur.d[kRot + 6], -cur.d[kRot + 10]);
+    // Reverse Z, right-handed: z = n / (f - n), w-term = f n / (f - n).
+    const double a = P[10], b = P[14];
+    const double farP = a != 0 ? b / a : 1e6;
+    const double nearP = a != 0 ? a * farP / (1 + a) : b;
+    c.cameraNear = static_cast<float>(nearP);
+    c.cameraFar = static_cast<float>(farP);
+    c.cameraFOV = static_cast<float>(2 * std::atan(1 / P[5]));
+    c.cameraAspectRatio = static_cast<float>(P[5] / P[0]);
+    c.depthInverted = sl::Boolean::eTrue;
+    c.cameraMotionIncluded = sl::Boolean::eTrue;
+    c.motionVectors3D = sl::Boolean::eFalse;
+    c.reset = reset ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+    c.orthographicProjection = sl::Boolean::eFalse;
+    c.motionVectorsDilated = sl::Boolean::eFalse;
+    c.motionVectorsJittered = sl::Boolean::eFalse;  // the game's DLSS flags have no MVJittered
+    c.minRelativeLinearDepthObjectSeparation = g_set.separation;
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        Log("frame generation: camera near %.4f far %.1f, vertical FOV %.2f deg, aspect %.4f, position %.2f %.2f %.2f, forward %.3f %.3f %.3f",
+            c.cameraNear, c.cameraFar, c.cameraFOV * 57.29578f, c.cameraAspectRatio, c.cameraPos.x, c.cameraPos.y, c.cameraPos.z,
+            c.cameraFwd.x, c.cameraFwd.y, c.cameraFwd.z);
+    }
+    g_prevCam = cur;
+    g_havePrev = true;
+    return true;
+}
+
+// ---------------------------------------------------------------- frames, Reflex and DLSS-G options
+
+void Marker(sl::PCLMarker m) {
+    if (g_sl.pclSetMarker && g_token) g_sl.pclSetMarker(m, *g_token);
+}
+
+int EffectiveMode(int mode) {
+    if (mode == kDynamic && !g_dynamicSupported) return k2x;
+    if (mode >= k2x && mode <= k4x && static_cast<uint32_t>(mode) > g_maxFrames) return static_cast<int>(g_maxFrames);
+    return mode;
+}
+
+void SetFrameGeneration(bool on) {
+    if (!g_sl.dlssgSetOptions) return;
+    if (!g_capsKnown && g_sl.dlssgGetState) {
+        sl::DLSSGState st{};
+        if (g_sl.dlssgGetState(sl::ViewportHandle(0), st, nullptr) == sl::Result::eOk) {
+            g_capsKnown = true;
+            g_maxFrames = st.numFramesToGenerateMax ? st.numFramesToGenerateMax : 1;
+            g_dynamicSupported = st.bIsDynamicMFGSupported == sl::Boolean::eTrue;
+            Log("frame generation: up to %u generated frames per rendered frame, Dynamic %s", g_maxFrames,
+                g_dynamicSupported ? "supported" : "not supported");
+        }
+    }
+    const int mode = on ? EffectiveMode(g_set.mode) : kOff;
+    if (mode == g_appliedMode) return;
+    sl::DLSSGOptions o{};
+    o.mode = mode == kOff ? sl::DLSSGMode::eOff : mode == kDynamic ? sl::DLSSGMode::eDynamic : sl::DLSSGMode::eOn;
+    o.numFramesToGenerate = mode >= k2x && mode <= k4x ? static_cast<uint32_t>(mode) : 1;
+    o.dynamicTargetFrameRate = 0;
+    o.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
+    o.colorWidth = g_bbWidth, o.colorHeight = g_bbHeight;
+    o.colorBufferFormat = static_cast<uint32_t>(g_bbFormat);
+    const sl::Result r = g_sl.dlssgSetOptions(sl::ViewportHandle(0), o);
+    if (r != sl::Result::eOk) Log("frame generation: slDLSSGSetOptions(%s) failed: %d", kModeNames[mode], static_cast<int>(r));
+    else Log("frame generation %s (back buffers %ux%u format %u)", mode == kOff ? "paused" : kModeNames[mode], g_bbWidth,
+             g_bbHeight, static_cast<uint32_t>(g_bbFormat));
+    g_appliedMode = mode;
+    g_fgOn = mode != kOff;
+}
+
+void BeforePresent() {
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    if (!g_ready) return;
+    ++g_presents;
+    Marker(sl::PCLMarker::eRenderSubmitEnd);
+    SetFrameGeneration(g_set.mode != kOff && g_tagged > 0 && InputsSteady(g_inputs.Has(g_frame)));
+    if (g_sl.dlssgGetState && g_presents % 30 == 0) {
+        sl::DLSSGState st{};
+        if (g_sl.dlssgGetState(sl::ViewportHandle(0), st, nullptr) == sl::Result::eOk) {
+            if (st.status != g_state.status || st.numFramesActuallyPresented != g_state.numFramesActuallyPresented || g_presents == 30) {
+                sl::ReflexState rs{};
+                const bool reflex = g_sl.reflexGetState && g_sl.reflexGetState(rs) == sl::Result::eOk;
+                const unsigned s = static_cast<unsigned>(st.status);
+                Log("frame generation state: %s, %u frame(s) presented per game frame, status 0x%x%s%s%s%s%s, max generated %u; "
+                    "Reflex low latency %s",
+                    g_fgOn ? "on" : "off", st.numFramesActuallyPresented, s, (s & 1) ? " resolution-too-low" : "",
+                    (s & 2) ? " reflex-not-detected" : "", (s & 4) ? " hdr-format-not-supported" : "",
+                    (s & 8) ? " constants-invalid" : "", (s & 16) ? " GetCurrentBackBufferIndex-not-called" : "",
+                    st.numFramesToGenerateMax, !reflex ? "unknown" : rs.lowLatencyAvailable ? "available" : "NOT available");
+            }
+            g_state = st;
+        }
+    }
+    Marker(sl::PCLMarker::ePresentStart);
+}
+
+void AfterPresent() {
+    sl::FrameToken* token = nullptr;
+    {
+        std::lock_guard<std::recursive_mutex> lock(g_mutex);
+        if (!g_ready) return;
+        Marker(sl::PCLMarker::ePresentEnd);
+        const uint32_t next = g_frame + 1;
+        if (g_sl.getNewFrameToken(token, &next) != sl::Result::eOk || !token) return;
+        g_token = token, g_frame = next;
+    }
+    if (g_sl.reflexSleep) g_sl.reflexSleep(*token);
+    g_sl.pclSetMarker(sl::PCLMarker::eSimulationStart, *token);
+    g_sl.pclSetMarker(sl::PCLMarker::eSimulationEnd, *token);
+    g_sl.pclSetMarker(sl::PCLMarker::eRenderSubmitStart, *token);
+}
+
+// ---------------------------------------------------------------- vtable hooks
+
+struct PatchRecord {
+    void** entry;
+    void* hook;
+    void* original;
+};
+PatchRecord g_patches[8];
+int g_patchCount = 0;
+
+void Write(void** entry, void* value) {
+    DWORD old = 0;
+    if (!VirtualProtect(entry, sizeof(void*), PAGE_READWRITE, &old)) return;
+    *entry = value;
+    VirtualProtect(entry, sizeof(void*), old, &old);
+}
+
+bool Patch(void* object, int slot, void* hook, void** original) {
+    void** entry = &(*static_cast<void***>(object))[slot];
+    for (int i = 0; i < g_patchCount; ++i)
+        if (g_patches[i].entry == entry && *entry == hook) return true;
+    if (g_patchCount == 8) return false;
+    *original = *entry;
+    g_patches[g_patchCount++] = {entry, hook, *original};
+    Write(entry, hook);
+    return true;
+}
+
+void Unpatch() {
+    for (int i = g_patchCount - 1; i >= 0; --i)
+        if (*g_patches[i].entry == g_patches[i].hook) Write(g_patches[i].entry, g_patches[i].original);
+    g_patchCount = 0;
+}
+
+using PresentFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
+using Present1Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
+using CreateSwapChainFn = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**);
+using CreateForHwndFn = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*,
+                                                    const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**);
+PresentFn g_present = nullptr;
+Present1Fn g_present1 = nullptr;
+CreateSwapChainFn g_createSwapChain = nullptr;
+CreateForHwndFn g_createForHwnd = nullptr;
+
+HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
+    const bool frame = (flags & DXGI_PRESENT_TEST) == 0;
+    if (frame) BeforePresent();
+    const HRESULT hr = g_present(sc, sync, flags);
+    if (frame) AfterPresent();
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE HookPresent1(IDXGISwapChain1* sc, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* p) {
+    const bool frame = (flags & DXGI_PRESENT_TEST) == 0;
+    if (frame) BeforePresent();
+    const HRESULT hr = g_present1(sc, sync, flags, p);
+    if (frame) AfterPresent();
+    return hr;
+}
+
+bool CalledFromStreamline(void* ret) {
+    HMODULE mod = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            static_cast<LPCWSTR>(ret), &mod))
+        return false;
+    wchar_t path[MAX_PATH] = {};
+    GetModuleFileNameW(mod, path, MAX_PATH);
+    const wchar_t* name = wcsrchr(path, L'\\');
+    name = name ? name + 1 : path;
+    return _wcsnicmp(name, L"sl.", 3) == 0 || _wcsnicmp(name, L"nvngx", 5) == 0;
+}
+
+thread_local bool t_creating = false;
+
+bool InitStreamline(ID3D12Device* device, std::string& error);
+
+bool EnsureStreamline(IUnknown* queueOrDevice) {
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    if (g_initTried) return g_ready;
+    ID3D12CommandQueue* queue = nullptr;
+    if (!queueOrDevice || FAILED(queueOrDevice->QueryInterface(IID_PPV_ARGS(&queue)))) return false;
+    g_initTried = true;
+    ID3D12Device* device = nullptr;
+    const HRESULT hr = queue->GetDevice(IID_PPV_ARGS(&device));
+    queue->Release();
+    std::string err;
+    if (FAILED(hr) || !device) err = "couldn't get the swapchain's device";
+    else if (!InitStreamline(device, err)) device->Release(), device = nullptr;
+    if (!device) {
+        g_status = err;
+        Log("frame generation: %s", err.c_str());
+        return false;
+    }
+    device->Release();
+    g_ready = true;
+    g_status = "ready";
+    Log("frame generation: Streamline 2.14 started for the game's swapchain");
+    return true;
+}
+
+void* UpgradeFactory(IUnknown* factory) {
+    factory->AddRef();
+    void* p = factory;
+    const sl::Result r = g_sl.upgradeInterface(&p);
+    if (r != sl::Result::eOk || !p || p == factory) {
+        factory->Release();
+        Log("frame generation: slUpgradeInterface(factory) failed: %d", static_cast<int>(r));
+        return nullptr;
+    }
+    return p;
+}
+
+void HookProxyPresent(IDXGISwapChain* sc) {
+    const bool hooked = Patch(sc, 8, reinterpret_cast<void*>(&HookPresent), reinterpret_cast<void**>(&g_present)) &&
+                        Patch(sc, 22, reinterpret_cast<void*>(&HookPresent1), reinterpret_cast<void**>(&g_present1));
+    g_upgraded = hooked;
+    Log("frame generation: swapchain created through Streamline%s", hooked ? "" : " (present hook FAILED)");
+}
+
+// Streamline refused the swapchain: shut it down, and the game gets its own swapchain (CallistoDLSS 1.0.4).
+void StreamlineSwapchainFailed(const char* call, HRESULT hr) {
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    g_slSwapchainFailed = true;
+    Log("frame generation: %s through Streamline failed: 0x%08lx; the game's own swapchain is used", call,
+        static_cast<unsigned long>(hr));
+    if (g_ready) {
+        g_ready = false;
+        g_token = nullptr;
+        g_upgraded = false;
+        g_fgOn = false;
+        g_sl.shutdown();
+        Log("frame generation: Streamline shut down");
+    }
+    g_status = "Streamline couldn't create the game's swapchain (see the log)";
+}
+
+HRESULT STDMETHODCALLTYPE HookCreateSwapChain(IDXGIFactory* f, IUnknown* dev, DXGI_SWAP_CHAIN_DESC* desc, IDXGISwapChain** out) {
+    if (t_creating || CalledFromStreamline(_ReturnAddress()) || g_slSwapchainFailed || !EnsureStreamline(dev))
+        return g_createSwapChain(f, dev, desc, out);
+    void* proxy = UpgradeFactory(f);
+    if (!proxy) return g_createSwapChain(f, dev, desc, out);
+    t_creating = true;
+    const HRESULT hr = static_cast<IDXGIFactory*>(proxy)->CreateSwapChain(dev, desc, out);
+    t_creating = false;
+    static_cast<IUnknown*>(proxy)->Release();
+    if (SUCCEEDED(hr) && out && *out) {
+        HookProxyPresent(*out);
+        return hr;
+    }
+    StreamlineSwapchainFailed("CreateSwapChain", hr);
+    if (out) *out = nullptr;
+    return g_createSwapChain(f, dev, desc, out);
+}
+
+HRESULT STDMETHODCALLTYPE HookCreateForHwnd(IDXGIFactory2* f, IUnknown* dev, HWND hwnd, const DXGI_SWAP_CHAIN_DESC1* desc,
+                                            const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fs, IDXGIOutput* output, IDXGISwapChain1** out) {
+    if (t_creating || CalledFromStreamline(_ReturnAddress()) || g_slSwapchainFailed || !EnsureStreamline(dev))
+        return g_createForHwnd(f, dev, hwnd, desc, fs, output, out);
+    void* proxy = UpgradeFactory(f);
+    if (!proxy) return g_createForHwnd(f, dev, hwnd, desc, fs, output, out);
+    t_creating = true;
+    const HRESULT hr = static_cast<IDXGIFactory2*>(proxy)->CreateSwapChainForHwnd(dev, hwnd, desc, fs, output, out);
+    t_creating = false;
+    static_cast<IUnknown*>(proxy)->Release();
+    if (SUCCEEDED(hr) && out && *out) {
+        HookProxyPresent(*out);
+        return hr;
+    }
+    StreamlineSwapchainFailed("CreateSwapChainForHwnd", hr);
+    if (out) *out = nullptr;
+    return g_createForHwnd(f, dev, hwnd, desc, fs, output, out);
+}
+
+bool HookFactory(std::string& error) {
+    wchar_t sys[MAX_PATH] = {};
+    GetSystemDirectoryW(sys, MAX_PATH);
+    HMODULE dxgi = LoadLibraryW((std::wstring(sys) + L"\\dxgi.dll").c_str());
+    using CreateFactory2 = HRESULT(WINAPI*)(UINT, REFIID, void**);
+    auto create = dxgi ? reinterpret_cast<CreateFactory2>(GetProcAddress(dxgi, "CreateDXGIFactory2")) : nullptr;
+    IDXGIFactory2* factory = nullptr;
+    if (!create || FAILED(create(0, IID_PPV_ARGS(&factory)))) {
+        error = "couldn't create a DXGI factory";
+        return false;
+    }
+    const bool ok = Patch(factory, 10, reinterpret_cast<void*>(&HookCreateSwapChain), reinterpret_cast<void**>(&g_createSwapChain)) &&
+                    Patch(factory, 15, reinterpret_cast<void*>(&HookCreateForHwnd), reinterpret_cast<void**>(&g_createForHwnd));
+    factory->Release();
+    if (!ok) error = "couldn't hook swapchain creation";
+    return ok;
+}
+
+// ---------------------------------------------------------------- Streamline
+
+void OnSlLog(sl::LogType type, const char* msg) {
+    if (type == sl::LogType::eInfo) return;
+    std::string s = msg ? msg : "";
+    while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+    Log("streamline %s: %s", type == sl::LogType::eError ? "error" : "warning", s.c_str());
+}
+
+template <typename T>
+bool Proc(T*& fn, const char* name) {
+    fn = reinterpret_cast<T*>(GetProcAddress(g_sl.mod, name));
+    return fn != nullptr;
+}
+
+template <typename T>
+void Feature(sl::Feature f, T*& fn, const char* name) {
+    void* p = nullptr;
+    fn = g_sl.getFeatureFunction(f, name, p) == sl::Result::eOk ? reinterpret_cast<T*>(p) : nullptr;
+    if (!fn) Log("frame generation: %s not available", name);
+}
+
+bool InitStreamline(ID3D12Device* device, std::string& error) {
+    static std::wstring dir;
+    dir = ExeDir() + L"streamline\\";
+    const std::wstring interposer = dir + L"sl.interposer.dll";
+    if (GetFileAttributesW(interposer.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        error = "streamline\\sl.interposer.dll missing next to RDR2.exe";
+        return false;
+    }
+    if (!sl::security::verifyEmbeddedSignature(interposer.c_str())) {
+        error = "sl.interposer.dll isn't signed by NVIDIA";
+        return false;
+    }
+    g_sl.mod = LoadLibraryW(interposer.c_str());
+    if (!g_sl.mod || !Proc(g_sl.init, "slInit") || !Proc(g_sl.shutdown, "slShutdown") ||
+        !Proc(g_sl.isFeatureSupported, "slIsFeatureSupported") || !Proc(g_sl.setTagForFrame, "slSetTagForFrame") ||
+        !Proc(g_sl.setConstants, "slSetConstants") || !Proc(g_sl.getFeatureFunction, "slGetFeatureFunction") ||
+        !Proc(g_sl.getNewFrameToken, "slGetNewFrameToken") || !Proc(g_sl.setD3DDevice, "slSetD3DDevice") ||
+        !Proc(g_sl.upgradeInterface, "slUpgradeInterface")) {
+        error = "couldn't load sl.interposer.dll";
+        return false;
+    }
+    sl::Preferences pref{};
+    const wchar_t* paths[] = {dir.c_str()};
+    pref.pathsToPlugins = paths;
+    pref.numPathsToPlugins = 1;
+    pref.pathToLogsAndData = dir.c_str();  // sl.log
+    pref.logLevel = sl::LogLevel::eDefault;
+    pref.logMessageCallback = &OnSlLog;
+    pref.flags = sl::PreferenceFlags::eDisableCLStateTracking | sl::PreferenceFlags::eUseManualHooking |
+                 sl::PreferenceFlags::eUseFrameBasedResourceTagging;
+    static const sl::Feature features[] = {sl::kFeatureDLSS_G, sl::kFeatureReflex, sl::kFeaturePCL};
+    pref.featuresToLoad = features;
+    pref.numFeaturesToLoad = 3;
+    pref.engine = sl::EngineType::eCustom;
+    pref.engineVersion = "RAGE";
+    pref.projectId = kProjectId;
+    pref.renderAPI = sl::RenderAPI::eD3D12;
+    sl::Result r = g_sl.init(pref, sl::kSDKVersion);
+    if (r != sl::Result::eOk) {
+        error = "slInit failed (" + std::to_string(static_cast<int>(r)) + ")";
+        return false;
+    }
+    r = g_sl.setD3DDevice(device);
+    if (r != sl::Result::eOk) {
+        error = "slSetD3DDevice failed (" + std::to_string(static_cast<int>(r)) + ")";
+        return false;
+    }
+    LUID luid = device->GetAdapterLuid();
+    sl::AdapterInfo adapter{};
+    adapter.deviceLUID = reinterpret_cast<uint8_t*>(&luid);
+    adapter.deviceLUIDSizeInBytes = sizeof(luid);
+    r = g_sl.isFeatureSupported(sl::kFeatureDLSS_G, adapter);
+    if (r != sl::Result::eOk) {
+        error = "DLSS Frame Generation not supported here (" + std::to_string(static_cast<int>(r)) +
+                "): needs an RTX 40/50, a recent driver and hardware-accelerated GPU scheduling";
+        return false;
+    }
+    Feature(sl::kFeatureDLSS_G, g_sl.dlssgSetOptions, "slDLSSGSetOptions");
+    Feature(sl::kFeatureDLSS_G, g_sl.dlssgGetState, "slDLSSGGetState");
+    Feature(sl::kFeatureReflex, g_sl.reflexSetOptions, "slReflexSetOptions");
+    Feature(sl::kFeatureReflex, g_sl.reflexSleep, "slReflexSleep");
+    Feature(sl::kFeatureReflex, g_sl.reflexGetState, "slReflexGetState");
+    Feature(sl::kFeaturePCL, g_sl.pclSetMarker, "slPCLSetMarker");
+    if (!g_sl.dlssgSetOptions || !g_sl.reflexSetOptions || !g_sl.pclSetMarker) {
+        error = "Streamline features missing (see the log)";
+        return false;
+    }
+    sl::ReflexOptions reflex{};
+    reflex.mode = sl::ReflexMode::eLowLatency;  // DLSS-G requires Reflex
+    r = g_sl.reflexSetOptions(reflex);
+    if (r != sl::Result::eOk) Log("frame generation: slReflexSetOptions failed: %d", static_cast<int>(r));
+    const uint32_t first = 0;
+    if (g_sl.getNewFrameToken(g_token, &first) != sl::Result::eOk) {
+        error = "slGetNewFrameToken failed";
+        return false;
+    }
+    g_frame = 0;
+    return true;
+}
+
+// The game's own Reflex setting (Documents\Rockstar Games\Red Dead Redemption 2\Settings\system.xml):
+// two Reflex controllers fight, so the overlay says to switch the game's off.
+void ReadGameReflex() {
+    PWSTR docs = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_Documents, 0, nullptr, &docs))) return;
+    const std::wstring path = std::wstring(docs) + L"\\Rockstar Games\\Red Dead Redemption 2\\Settings\\system.xml";
+    CoTaskMemFree(docs);
+    FILE* f = _wfopen(path.c_str(), L"rb");
+    if (!f) return;
+    std::string s;
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) s.append(buf, n);
+    fclose(f);
+    const size_t at = s.find("<ReflexSettings>");
+    if (at == std::string::npos) return;
+    const std::string v = s.substr(at + 16, 40);
+    g_gameReflexOn = v.rfind("kSettingReflex_Off", 0) != 0;
+    Log("frame generation: game's own Reflex setting: %s", v.substr(0, v.find('<')).c_str());
+}
+
+bool g_factoryHooked = false;
+
+void OnInitDevice(device* dev) {
+    if (dev->get_api() != device_api::d3d12) return;
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    if (g_factoryHooked || !g_set.enabled) return;
+    std::string err;
+    if (!HookFactory(err)) {
+        g_status = err;
+        Log("frame generation: %s", err.c_str());
+        return;
+    }
+    g_factoryHooked = true;
+    g_status = "waiting for the game's swapchain";
+    Log("frame generation: swapchain creation hooked");
+}
+
+void OnDestroyDevice(device* dev) {
+    if (dev->get_api() != device_api::d3d12) return;
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    g_pending.clear();
+    if (!g_ready) return;
+    g_ready = false;
+    g_status = "shut down";
+    g_sl.shutdown();
+    Log("frame generation: Streamline shut down");
+}
+
+void OnResetList(command_list* cl) {
+    {
+        std::lock_guard<std::mutex> lock(g_camMutex);
+        auto it = g_camLists.find(cl->get_native());
+        if (it != g_camLists.end()) {
+            if (it->second) --g_camWanted;
+            g_camLists.erase(it);
+        }
+    }
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    g_pending.erase(cl->get_native());
+}
+
+void GiveInputs(const PendingInputs& p) {
+    if (g_inputs.Has(g_frame)) return void(++g_tagWhy["second set in a frame"]);
+    if (!g_token) return void(++g_tagWhy["no frame token"]);
+    sl::Result r = g_sl.setConstants(p.constants, *g_token, sl::ViewportHandle(0));
+    if (r != sl::Result::eOk) {
+        static int logged = 0;
+        if (logged++ < 10) Log("frame generation: slSetConstants failed: %d", static_cast<int>(r));
+        return;
+    }
+    // Both in the shader-resource state from the game's barriers after its DLSS call to the end of the frame.
+    constexpr uint32_t kSrv = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    sl::Resource depthRes(sl::ResourceType::eTex2d, p.depth, nullptr, nullptr, kSrv);
+    sl::Resource motionRes(sl::ResourceType::eTex2d, p.motion, nullptr, nullptr, kSrv);
+    const sl::Extent extent{0, 0, p.rw, p.rh};
+    const sl::Extent bbExtent{0, 0, g_bbWidth, g_bbHeight};
+    const sl::ResourceTag tags[3] = {
+        sl::ResourceTag(&depthRes, sl::kBufferTypeDepth, sl::ResourceLifecycle::eValidUntilPresent, &extent),
+        sl::ResourceTag(&motionRes, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eValidUntilPresent, &extent),
+        sl::ResourceTag(nullptr, sl::kBufferTypeBackbuffer, sl::ResourceLifecycle::eValidUntilPresent, &bbExtent)};
+    r = g_sl.setTagForFrame(*g_token, sl::ViewportHandle(0), tags, g_bbWidth ? 3 : 2, nullptr);
+    if (r != sl::Result::eOk) {
+        static int logged = 0;
+        if (logged++ < 10) Log("frame generation: slSetTagForFrame failed: %d", static_cast<int>(r));
+        return;
+    }
+    g_inputs.Set(g_frame);
+    if (++g_tagged == 1) Log("frame generation: first frame tagged (%ux%u)", p.rw, p.rh);
+}
+
+void OnExecute(command_queue*, command_list* cl) {
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    if (g_pending.empty()) return;
+    auto it = g_pending.find(cl->get_native());
+    if (it == g_pending.end()) return;
+    const PendingInputs p = it->second;
+    g_pending.erase(it);
+    if (g_ready && g_token) GiveInputs(p);
+}
+
+void OnInitSwapchain(swapchain* sc, bool) {
+    const resource bb = sc->get_back_buffer(0);
+    if (!bb.handle) return;
+    const resource_desc d = sc->get_device()->get_resource_desc(bb);
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    if (d.texture.width != g_bbWidth || d.texture.height != g_bbHeight || d.texture.format != g_bbFormat) {
+        Log("frame generation: back buffers %ux%u format %u", d.texture.width, d.texture.height, static_cast<uint32_t>(d.texture.format));
+        g_appliedMode = -1;
+    }
+    g_bbWidth = d.texture.width, g_bbHeight = d.texture.height, g_bbFormat = d.texture.format;
+}
+
+void OnDestroySwapchain(swapchain*, bool) {
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    g_bbWidth = 0;
+}
+
+void HelpMarker(const char* text) {
+    ImGui::SameLine();
+    ImGui::TextDisabled("(?)");
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", text);
+}
+
+}  // namespace
+
+void FrameGenOnDlss(command_list* cl, ID3D12Resource* depth, ID3D12Resource* motion, uint32_t rw, uint32_t rh, float jx, float jy,
+                    bool reset) {
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    if (!g_ready || g_set.mode == kOff || !g_token) return;
+    if (!cl) return void(++g_tagWhy["no command list seen"]);
+    if (!depth || !motion || !rw || !rh) return void(++g_tagWhy["no depth or motion"]);
+    Camera cam;
+    if (!FindCamera(jx, jy, rw, rh, &cam)) return void(++g_tagWhy["no camera for this jitter"]);
+    PendingInputs p;
+    if (!BuildConstants(cam, jx, jy, rw, rh, reset, p.constants)) return void(++g_tagWhy["camera matrices"]);
+    p.depth = depth, p.motion = motion, p.rw = rw, p.rh = rh;
+    g_pending[cl->get_native()] = p;
+}
+
+void RegisterFrameGen() {
+    reshade::get_config_value(nullptr, RD_PRODUCT, "FrameGenMode", g_set.mode);
+    if (g_set.mode < kOff || g_set.mode >= kModeCount) g_set.mode = kOff;
+    reshade::get_config_value(nullptr, RD_PRODUCT, "ObjectSeparation", g_set.separation);
+    if (!(g_set.separation >= 1 && g_set.separation <= 100)) g_set.separation = 40;
+    g_set.enabled = g_set.mode != kOff;
+    if (g_set.enabled) Log("frame generation: DLSS %s", kModeNames[g_set.mode]);
+    ReadGameReflex();
+    reshade::register_event<reshade::addon_event::init_device>(&OnInitDevice);
+    reshade::register_event<reshade::addon_event::destroy_device>(&OnDestroyDevice);
+    reshade::register_event<reshade::addon_event::init_swapchain>(&OnInitSwapchain);
+    reshade::register_event<reshade::addon_event::destroy_swapchain>(&OnDestroySwapchain);
+    reshade::register_event<reshade::addon_event::execute_command_list>(&OnExecute);
+    reshade::register_event<reshade::addon_event::reset_command_list>(&OnResetList);
+    reshade::register_event<reshade::addon_event::init_pipeline>(&OnInitPipeline);
+    reshade::register_event<reshade::addon_event::bind_pipeline>(&OnBindPipelineCam);
+    reshade::register_event<reshade::addon_event::bind_descriptor_tables>(&OnBindTablesCam);
+}
+
+void UnregisterFrameGen() {
+    reshade::unregister_event<reshade::addon_event::init_device>(&OnInitDevice);
+    reshade::unregister_event<reshade::addon_event::destroy_device>(&OnDestroyDevice);
+    reshade::unregister_event<reshade::addon_event::init_swapchain>(&OnInitSwapchain);
+    reshade::unregister_event<reshade::addon_event::destroy_swapchain>(&OnDestroySwapchain);
+    reshade::unregister_event<reshade::addon_event::execute_command_list>(&OnExecute);
+    reshade::unregister_event<reshade::addon_event::reset_command_list>(&OnResetList);
+    reshade::unregister_event<reshade::addon_event::init_pipeline>(&OnInitPipeline);
+    reshade::unregister_event<reshade::addon_event::bind_pipeline>(&OnBindPipelineCam);
+    reshade::unregister_event<reshade::addon_event::bind_descriptor_tables>(&OnBindTablesCam);
+    Unpatch();
+}
+
+std::string FrameGenHeadline(bool* warn) {
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    *warn = false;
+    if (!g_set.enabled) return g_set.mode != kOff ? ((*warn = true), "Frame generation: restart the game to start it") : "Frame generation off";
+    if (!g_ready) return (*warn = true), "Frame generation: " + g_status;
+    if (!g_upgraded) return (*warn = true), "Frame generation not running: the game's swapchain wasn't handed over";
+    if (!g_fgOn) return "Frame generation paused (DLSS off, menu or loading)";
+    char buf[96];
+    snprintf(buf, sizeof(buf), "Frame generation %s: %u frames per rendered frame",
+             g_appliedMode >= 0 && g_appliedMode < kModeCount ? kModeNames[g_appliedMode] : "on", g_state.numFramesActuallyPresented);
+    return buf;
+}
+
+void DrawFrameGenSettings() {
+    ImGui::SeparatorText("Frame generation");
+    int mode = g_set.mode;
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 14.0f);
+    if (ImGui::Combo("DLSS Frame Generation", &mode, kModeNames, kModeCount)) {
+        g_set.mode = mode;
+        reshade::set_config_value(nullptr, RD_PRODUCT, "FrameGenMode", g_set.mode);
+        Log("settings: frame generation %s", kModeNames[mode]);
+    }
+    HelpMarker("NVIDIA's frame generation (RTX 40 and 50 series). 2x, 3x and 4x add 1, 2 or 3 generated frames per rendered "
+               "frame (3x and 4x need an RTX 50); Dynamic picks the multiplier to reach the display's refresh rate.\n\nNeeds "
+               "the game's DLSS on. Switching it on takes a game restart; the multipliers and Off switch right away.");
+    if (g_gameReflexOn)
+        ImGui::TextColored(kWarn, "Set the game's NVIDIA Reflex to Off (Graphics settings): frame generation runs Reflex itself.");
+    float sep = g_set.separation;
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 14.0f);
+    if (ImGui::SliderFloat("Object separation", &sep, 1, 40, "%.0f")) g_set.separation = sep;
+    if (ImGui::IsItemDeactivatedAfterEdit()) {
+        reshade::set_config_value(nullptr, RD_PRODUCT, "ObjectSeparation", g_set.separation);
+        Log("settings: object separation %.0f", g_set.separation);
+    }
+    HelpMarker("How far apart in depth two things must be for frame generation to move them separately (NVIDIA's default 40). "
+               "Lower it if people moving in front of walls ghost.");
+}
+
+void DrawFrameGenStatus() {
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    if (!g_ready) {
+        ImGui::TextDisabled("Streamline: %s", g_status.c_str());
+        return;
+    }
+    const unsigned st = static_cast<unsigned>(g_state.status);
+    ImGui::TextDisabled("Streamline 2.14: %s; up to %u generated frames, Dynamic %s",
+                        g_fgOn && g_appliedMode >= 0 ? kModeNames[g_appliedMode] : "paused", g_maxFrames,
+                        g_dynamicSupported ? "supported" : "not supported");
+    if (st)
+        ImGui::TextColored(kWarn, "DLSS-G status 0x%x%s%s%s%s%s", st, (st & 1) ? " resolution too low" : "",
+                           (st & 2) ? " Reflex not detected" : "", (st & 4) ? " HDR format not supported" : "",
+                           (st & 8) ? " constants invalid" : "", (st & 16) ? " back buffer index not queried" : "");
+    ImGui::TextDisabled("Game frames %llu, with inputs %llu; camera reads %llu", static_cast<unsigned long long>(g_presents.load()),
+                        static_cast<unsigned long long>(g_tagged.load()), static_cast<unsigned long long>(g_cameraReads.load()));
+    for (const auto& [why, n] : g_tagWhy) ImGui::TextDisabled("  not tagged: %s (%u)", why.c_str(), n);
+}
+
+}  // namespace rd

@@ -32,8 +32,8 @@ $minhook = "`"$mh\buffer.c`" `"$mh\hook.c`" `"$mh\trampoline.c`" `"$mh\hde\hde64
 $cmd = @(
     "call `"$vcvars`" >nul",
     ("cl /nologo /std:c++17 /O2 /EHsc /MT /W3 /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX " +
-     "/I `"$root\third_party\imgui`" /I `"$root\third_party\reshade\include`" /I `"$root\third_party\dlss\include`" /I `"$root\third_party\minhook\include`" " +
-     "/Fo`"$obj\\`" `"$root\src\main.cpp`" `"$root\src\ngx.cpp`" `"$root\third_party\reshade\utils\descriptor_tracking.cpp`" $minhook user32.lib advapi32.lib " +
+     "/I `"$root\third_party\imgui`" /I `"$root\third_party\reshade\include`" /I `"$root\third_party\dlss\include`" /I `"$root\third_party\minhook\include`" /I `"$root\third_party\streamline\include`" " +
+     "/Fo`"$obj\\`" `"$root\src\main.cpp`" `"$root\src\ngx.cpp`" `"$root\src\framegen.cpp`" `"$root\third_party\reshade\utils\descriptor_tracking.cpp`" $minhook user32.lib advapi32.lib ole32.lib shell32.lib d3d12.lib dxgi.lib " +
      "/link /DLL /OUT:`"$addon`" /PDB:`"$obj\RDR2FG.pdb`" /DEBUG")
 ) -join " && "
 cmd /c $cmd
@@ -45,6 +45,20 @@ if ($Install) {
     if (Get-Process RDR2 -ErrorAction SilentlyContinue) { throw "Close the game first." }
     Copy-Item $addon $GameBin -Force
     Write-Host "Installed $addon to $GameBin"
+    # NVIDIA's Streamline 2.14.16 runtime (frame generation) in RDR2's folder\streamline: bin\x64 of
+    # NVIDIA's Streamline SDK release, copied to third_party\streamline\bin\x64 (not in the repository).
+    $sl = "$root\third_party\streamline\bin\x64"
+    $slFiles = "sl.interposer.dll", "sl.common.dll", "sl.dlss_g.dll", "sl.reflex.dll", "sl.pcl.dll", "nvngx_dlssg.dll"
+    foreach ($f in $slFiles) { if (-not (Test-Path "$sl\$f")) { throw "$f not found in $sl (unzip NVIDIA's Streamline 2.14.16 release there)" } }
+    New-Item -ItemType Directory -Force "$GameBin\streamline" | Out-Null
+    foreach ($f in $slFiles) { Copy-Item "$sl\$f" "$GameBin\streamline" -Force }
+    # Streamline starts NGX before the game does (it's started with the swapchain), with streamline\
+    # as NGX's feature path; the game's DLSS then wasn't found next to the exe (CallistoDLSS). The
+    # game's own nvngx_dlss.dll goes in streamline\ too, so the same DLSS version runs.
+    Copy-Item "$GameBin\nvngx_dlss.dll" "$GameBin\streamline\nvngx_dlss.dll" -Force
+    Copy-Item "$root\third_party\streamline\license.txt" "$GameBin\streamline\streamline.license.txt" -Force
+    Copy-Item "$root\third_party\streamline\licenses\reflex.license.txt" "$GameBin\streamline" -Force
+    Write-Host "Installed Streamline to $GameBin\streamline"
     if (-not (Test-Path "$GameBin\dxgi.dll")) {
         if (-not (Test-Path $ReShadeDll)) { throw "ReShade not found at $ReShadeDll (pass -ReShadeDll)" }
         Copy-Item $ReShadeDll "$GameBin\dxgi.dll"

@@ -69,6 +69,22 @@ std::vector<rd::Jitter> g_recentJitters;
 thread_local int t_depth = 0;         // our detours nest when the exe's hook calls the driver's
 thread_local bool t_inEvaluate = false;
 thread_local std::string t_marker;    // the capture line waiting for NGX's first command
+thread_local command_list* t_evalList = nullptr;  // ReShade's handle of the list NGX records into
+
+// Whether <ret> is in RDR2.exe: Streamline's DLSS-G calls the same driver NGX, and only the game's
+// own DLSS calls are inputs.
+bool FromExe(void* ret) {
+    static uintptr_t base = 0, end = 0;
+    if (!base) {
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(GetModuleHandleW(nullptr));
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(reinterpret_cast<const char*>(dos) + dos->e_lfanew);
+        end = reinterpret_cast<uintptr_t>(dos) + nt->OptionalHeader.SizeOfImage;
+        base = reinterpret_cast<uintptr_t>(dos);
+    }
+    const uintptr_t a = reinterpret_cast<uintptr_t>(ret);
+    return a >= base && a < end;
+}
+std::atomic<uint64_t> g_otherEvaluates{0};  // NGX calls from elsewhere (Streamline's DLSS-G)
 
 // ---------------------------------------------------------------- helpers
 
@@ -272,6 +288,10 @@ NVSDK_NGX_Result D_Release(NVSDK_NGX_Handle* h) {
 template <int K>
 NVSDK_NGX_Result D_Evaluate(ID3D12GraphicsCommandList* cl, const NVSDK_NGX_Handle* h, const NVSDK_NGX_Parameter* p, void* cb) {
     if (t_depth > 0) return o_Evaluate[K](cl, h, p, cb);
+    if (!FromExe(_ReturnAddress())) {
+        ++g_otherEvaluates;
+        return o_Evaluate[K](cl, h, p, cb);
+    }
 
     const unsigned id = HandleId(h);
     const uint64_t n = ++g_evaluates;
@@ -342,10 +362,27 @@ NVSDK_NGX_Result D_Evaluate(ID3D12GraphicsCommandList* cl, const NVSDK_NGX_Handl
 
     if (rd::CaptureRecording()) t_marker = "DLSS EVALUATE " + full;
     t_inEvaluate = true;
+    t_evalList = nullptr;
     ++t_depth;
     const NVSDK_NGX_Result r = o_Evaluate[K](cl, h, p, cb);
     --t_depth;
     t_inEvaluate = false;
+    if (NVSDK_NGX_SUCCEED(r)) {
+        int feature = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            auto it = g_features.find(id);
+            if (it != g_features.end()) feature = it->second.feature;
+        }
+        if (feature == NVSDK_NGX_Feature_SuperSampling) {
+            ID3D12Resource* depth = nullptr;
+            ID3D12Resource* motion = nullptr;
+            Get(p, NVSDK_NGX_Parameter_Depth, &depth);
+            Get(p, NVSDK_NGX_Parameter_MotionVectors, &motion);
+            rd::FrameGenOnDlss(t_evalList, depth, motion, sw ? sw : w, sh ? sh : h2, jx, jy, reset != 0);
+        }
+    }
+    t_evalList = nullptr;
     if (!t_marker.empty()) {
         // NGX recorded nothing through ReShade's command list (or the capture began meanwhile).
         rd::CaptureFrameNote("(not in a list) " + t_marker);
@@ -492,8 +529,13 @@ void RemoveNgxHooks() {
     MH_Uninitialize();
 }
 
+void NgxSeeList(command_list* cl) {
+    if (t_inEvaluate && !t_evalList) t_evalList = cl;
+}
+
 bool NgxEventOnThisThread(command_list* cl) {
     if (!t_inEvaluate) return false;
+    if (!t_evalList) t_evalList = cl;
     if (!t_marker.empty()) {
         std::string m;
         m.swap(t_marker);
@@ -538,6 +580,7 @@ void DrawNgxStatus() {
     }
     ImGui::TextWrapped("Last call: %s", g_lastSummary.empty() ? "none" : g_lastSummary.c_str());
     ImGui::TextWrapped("Inputs: %s", g_lastSignature.empty() ? "none" : g_lastSignature.c_str());
+    ImGui::TextDisabled("Other NGX calls (Streamline): %llu", static_cast<unsigned long long>(g_otherEvaluates.load()));
 }
 
 }  // namespace rd
