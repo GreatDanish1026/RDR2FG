@@ -130,6 +130,7 @@ std::map<std::string, uint32_t> g_tagWhy;
 uint32_t g_missingHistory = ~0u, g_untagged = 0, g_pauseLogs = 0;
 bool g_inputsSteady = false;
 sl::DLSSGState g_state{};
+std::atomic<bool> g_diag{false};  // crash diagnostics on (see OnException)
 bool g_gameReflexOn = false;  // system.xml says the game's own Reflex is on
 
 // Frame generation pauses when 4 of the last 16 presents had no inputs and resumes after 8 in a row
@@ -418,7 +419,10 @@ void SetFrameGeneration(bool on) {
 void BeforePresent() {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     if (!g_ready) return;
-    ++g_presents;
+    if (++g_presents == 600 && g_diag) {
+        g_diag = false;
+        Log("frame generation: 600 frames presented, exception logging off");
+    }
     Marker(sl::PCLMarker::eRenderSubmitEnd);
     SetFrameGeneration(g_set.mode != kOff && g_tagged > 0 && InputsSteady(g_inputs.Has(g_frame)));
     if (g_sl.dlssgGetState && g_presents % 30 == 0) {
@@ -615,8 +619,10 @@ HRESULT STDMETHODCALLTYPE HookCreateForHwnd(IDXGIFactory2* f, IUnknown* dev, HWN
                                             const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fs, IDXGIOutput* output, IDXGISwapChain1** out) {
     if (t_creating || CalledFromStreamline(_ReturnAddress()) || g_slSwapchainFailed || !EnsureStreamline(dev))
         return g_createForHwnd(f, dev, hwnd, desc, fs, output, out);
+    Log("frame generation: slUpgradeInterface(factory)");
     void* proxy = UpgradeFactory(f);
     if (!proxy) return g_createForHwnd(f, dev, hwnd, desc, fs, output, out);
+    Log("frame generation: CreateSwapChainForHwnd through Streamline");
     t_creating = true;
     const HRESULT hr = static_cast<IDXGIFactory2*>(proxy)->CreateSwapChainForHwnd(dev, hwnd, desc, fs, output, out);
     t_creating = false;
@@ -648,6 +654,71 @@ bool HookFactory(std::string& error) {
     return ok;
 }
 
+// ---------------------------------------------------------------- crash diagnostics
+
+// While Streamline starts and for the first frames after, faults are logged with a stack (module +
+// offset) before the game's own handlers see them: 0.1.0 crashed inside RDR2.exe during slInit.
+
+std::atomic<int> g_diagLogs{0};
+PVOID g_veh = nullptr;
+
+void Where(DWORD64 addr, char* out, size_t n) {
+    HMODULE mod = nullptr;
+    char path[MAX_PATH] = "?";
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCSTR>(addr), &mod))
+        GetModuleFileNameA(mod, path, MAX_PATH);
+    const char* name = strrchr(path, '\\');
+    snprintf(out, n, "%s+0x%llx", name ? name + 1 : path, static_cast<unsigned long long>(addr - reinterpret_cast<DWORD64>(mod)));
+}
+
+int Unwind(CONTEXT* ctx, DWORD64* frames, int max) {
+    int n = 0;
+    __try {
+        for (; n < max && ctx->Rip; ++n) {
+            frames[n] = ctx->Rip;
+            DWORD64 base = 0;
+            PRUNTIME_FUNCTION fe = RtlLookupFunctionEntry(ctx->Rip, &base, nullptr);
+            if (!fe) {
+                ctx->Rip = *reinterpret_cast<DWORD64*>(ctx->Rsp);
+                ctx->Rsp += 8;
+            } else {
+                PVOID handler = nullptr;
+                DWORD64 frame = 0;
+                RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, ctx->Rip, fe, ctx, &handler, &frame, nullptr);
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return n;
+}
+
+LONG CALLBACK OnException(EXCEPTION_POINTERS* ep) {
+    const DWORD code = ep->ExceptionRecord->ExceptionCode;
+    if (!g_diag || code < 0xc0000000u || code == 0xe06d7363u) return EXCEPTION_CONTINUE_SEARCH;
+    if (g_diagLogs++ >= 12) return EXCEPTION_CONTINUE_SEARCH;
+    char where[160];
+    Where(reinterpret_cast<DWORD64>(ep->ExceptionRecord->ExceptionAddress), where, sizeof(where));
+    std::string s;
+    if (code == 0xc0000005u && ep->ExceptionRecord->NumberParameters >= 2) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), " (%s 0x%llx)", ep->ExceptionRecord->ExceptionInformation[0] ? "writing" : "reading",
+                 static_cast<unsigned long long>(ep->ExceptionRecord->ExceptionInformation[1]));
+        s = buf;
+    }
+    CONTEXT ctx = *ep->ContextRecord;
+    DWORD64 frames[20];
+    const int n = Unwind(&ctx, frames, 20);
+    for (int i = 0; i < n; ++i) {
+        char w[160];
+        Where(frames[i], w, sizeof(w));
+        s += i ? " <- " : "; stack: ";
+        s += w;
+    }
+    Log("exception 0x%08lx at %s thread %lu%s", code, where, GetCurrentThreadId(), s.c_str());
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 // ---------------------------------------------------------------- Streamline
 
 void OnSlLog(sl::LogType type, const char* msg) {
@@ -671,6 +742,13 @@ void Feature(sl::Feature f, T*& fn, const char* name) {
 }
 
 bool InitStreamline(ID3D12Device* device, std::string& error) {
+    // Streamline keeps pointers into this add-on (its log callback, the Present hooks): never unload it.
+    HMODULE self = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                       reinterpret_cast<LPCWSTR>(&InitStreamline), &self);
+    if (!g_veh) g_veh = AddVectoredExceptionHandler(1, &OnException);
+    g_diag = true;
+    Log("frame generation: starting Streamline");
     static std::wstring dir;
     dir = ExeDir() + L"streamline\\";
     const std::wstring interposer = dir + L"sl.interposer.dll";
@@ -696,7 +774,7 @@ bool InitStreamline(ID3D12Device* device, std::string& error) {
     pref.pathsToPlugins = paths;
     pref.numPathsToPlugins = 1;
     pref.pathToLogsAndData = dir.c_str();  // sl.log
-    pref.logLevel = sl::LogLevel::eDefault;
+    pref.logLevel = sl::LogLevel::eVerbose;
     pref.logMessageCallback = &OnSlLog;
     pref.flags = sl::PreferenceFlags::eDisableCLStateTracking | sl::PreferenceFlags::eUseManualHooking |
                  sl::PreferenceFlags::eUseFrameBasedResourceTagging;
@@ -707,11 +785,13 @@ bool InitStreamline(ID3D12Device* device, std::string& error) {
     pref.engineVersion = "RAGE";
     pref.projectId = kProjectId;
     pref.renderAPI = sl::RenderAPI::eD3D12;
+    Log("frame generation: slInit");
     sl::Result r = g_sl.init(pref, sl::kSDKVersion);
     if (r != sl::Result::eOk) {
         error = "slInit failed (" + std::to_string(static_cast<int>(r)) + ")";
         return false;
     }
+    Log("frame generation: slSetD3DDevice");
     r = g_sl.setD3DDevice(device);
     if (r != sl::Result::eOk) {
         error = "slSetD3DDevice failed (" + std::to_string(static_cast<int>(r)) + ")";
@@ -721,6 +801,7 @@ bool InitStreamline(ID3D12Device* device, std::string& error) {
     sl::AdapterInfo adapter{};
     adapter.deviceLUID = reinterpret_cast<uint8_t*>(&luid);
     adapter.deviceLUIDSizeInBytes = sizeof(luid);
+    Log("frame generation: slIsFeatureSupported");
     r = g_sl.isFeatureSupported(sl::kFeatureDLSS_G, adapter);
     if (r != sl::Result::eOk) {
         error = "DLSS Frame Generation not supported here (" + std::to_string(static_cast<int>(r)) +
@@ -739,6 +820,7 @@ bool InitStreamline(ID3D12Device* device, std::string& error) {
     }
     sl::ReflexOptions reflex{};
     reflex.mode = sl::ReflexMode::eLowLatency;  // DLSS-G requires Reflex
+    Log("frame generation: slReflexSetOptions");
     r = g_sl.reflexSetOptions(reflex);
     if (r != sl::Result::eOk) Log("frame generation: slReflexSetOptions failed: %d", static_cast<int>(r));
     const uint32_t first = 0;
