@@ -379,6 +379,8 @@ NVSDK_NGX_Result D_Evaluate(ID3D12GraphicsCommandList* cl, const NVSDK_NGX_Handl
             ID3D12Resource* motion = nullptr;
             Get(p, NVSDK_NGX_Parameter_Depth, &depth);
             Get(p, NVSDK_NGX_Parameter_MotionVectors, &motion);
+            static bool once = false;
+            if (!once) once = true, rd::Log("step: game's DLSS call returned 0x%x", static_cast<unsigned>(r));
             rd::FrameGenOnDlss(t_evalList, depth, motion, sw ? sw : w, sh ? sh : h2, jx, jy, reset != 0);
         }
     }
