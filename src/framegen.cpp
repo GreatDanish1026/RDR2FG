@@ -121,6 +121,118 @@ struct PendingInputs {
 };
 std::map<uint64_t, PendingInputs> g_pending;  // by native command list
 
+// Our copies of the game's depth (plane 0) and motion vectors, made right after its DLSS call: the game
+// may submit the next frame (which rewrites both) before presenting this one, and Streamline reads them
+// at the Present. Three sets, in turn; kept in the shader-resource state.
+constexpr D3D12_RESOURCE_STATES kSrvState =
+    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+// Our depth copies keep the game's depth-stencil flag (as CallistoDLSS's did) and rest in this state.
+constexpr D3D12_RESOURCE_STATES kDepthCopyState = D3D12_RESOURCE_STATE_DEPTH_READ | kSrvState;
+struct CopySet {
+    ID3D12Resource* depth = nullptr;
+    ID3D12Resource* motion = nullptr;
+};
+CopySet g_copies[3];
+int g_copyNext = 0;
+D3D12_RESOURCE_DESC g_copyDepthDesc{}, g_copyMotionDesc{};
+
+void ReleaseCopies() {
+    for (CopySet& c : g_copies) {
+        if (c.depth) c.depth->Release(), c.depth = nullptr;
+        if (c.motion) c.motion->Release(), c.motion = nullptr;
+    }
+    g_copyDepthDesc = {}, g_copyMotionDesc = {};
+}
+
+bool SameDesc(const D3D12_RESOURCE_DESC& a, const D3D12_RESOURCE_DESC& b) {
+    return a.Width == b.Width && a.Height == b.Height && a.Format == b.Format && a.Flags == b.Flags &&
+           a.DepthOrArraySize == b.DepthOrArraySize && a.MipLevels == b.MipLevels;
+}
+
+ID3D12Resource* MakeCopy(ID3D12Resource* like, const D3D12_RESOURCE_DESC& d, D3D12_RESOURCE_STATES state) {
+    ID3D12Device* dev = nullptr;
+    if (FAILED(like->GetDevice(IID_PPV_ARGS(&dev)))) return nullptr;
+    D3D12_HEAP_PROPERTIES heap = {};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    ID3D12Resource* r = nullptr;
+    const HRESULT hr = dev->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, state, nullptr, IID_PPV_ARGS(&r));
+    dev->Release();
+    if (FAILED(hr)) {
+        Log("frame generation: couldn't create a %llux%u copy (format %u): 0x%08lx", d.Width, d.Height, static_cast<unsigned>(d.Format),
+            static_cast<unsigned long>(hr));
+        return nullptr;
+    }
+    return r;
+}
+
+D3D12_RESOURCE_BARRIER Transition(ID3D12Resource* r, UINT sub, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
+    D3D12_RESOURCE_BARRIER b = {};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.pResource = r;
+    b.Transition.Subresource = sub;
+    b.Transition.StateBefore = from;
+    b.Transition.StateAfter = to;
+    return b;
+}
+
+// Records the copies on <list> right after the game's DLSS call. There the game's depth plane 0 is in
+// DEPTH_READ (its stencil plane in DEPTH_WRITE, left alone) and the motion vectors are shader
+// resources (docs/FINDINGS.md, capture around the DLSS call).
+bool CopyInputs(ID3D12GraphicsCommandList* list, ID3D12Resource* depth, ID3D12Resource* motion, CopySet* out) {
+    const D3D12_RESOURCE_DESC dd = depth->GetDesc(), md = motion->GetDesc();
+    if (!SameDesc(dd, g_copyDepthDesc) || !SameDesc(md, g_copyMotionDesc)) {
+        ReleaseCopies();
+        g_copyDepthDesc = dd, g_copyMotionDesc = md;
+        D3D12_RESOURCE_DESC cd = dd;
+        cd.MipLevels = 1, cd.DepthOrArraySize = 1;
+        D3D12_RESOURCE_DESC cm = md;
+        cm.MipLevels = 1, cm.DepthOrArraySize = 1;
+        cm.Flags = D3D12_RESOURCE_FLAG_NONE;
+        for (CopySet& c : g_copies) {
+            c.depth = MakeCopy(depth, cd, kDepthCopyState);
+            c.motion = MakeCopy(motion, cm, kSrvState);
+            if (!c.depth || !c.motion) {
+                ReleaseCopies();
+                return false;
+            }
+        }
+        Log("frame generation: created 3 copies of depth %llux%u (format %u) and motion vectors (format %u)", dd.Width, dd.Height,
+            static_cast<unsigned>(dd.Format), static_cast<unsigned>(md.Format));
+    }
+    CopySet& c = g_copies[g_copyNext];
+    g_copyNext = (g_copyNext + 1) % 3;
+    const D3D12_RESOURCE_BARRIER before[4] = {
+        Transition(depth, 0, D3D12_RESOURCE_STATE_DEPTH_READ, D3D12_RESOURCE_STATE_COPY_SOURCE),
+        Transition(motion, 0, kSrvState, D3D12_RESOURCE_STATE_COPY_SOURCE),
+        Transition(c.depth, 0, kDepthCopyState, D3D12_RESOURCE_STATE_COPY_DEST),
+        Transition(c.motion, 0, kSrvState, D3D12_RESOURCE_STATE_COPY_DEST)};
+    const D3D12_RESOURCE_BARRIER after[4] = {
+        Transition(depth, 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_DEPTH_READ),
+        Transition(motion, 0, D3D12_RESOURCE_STATE_COPY_SOURCE, kSrvState),
+        Transition(c.depth, 0, D3D12_RESOURCE_STATE_COPY_DEST, kDepthCopyState),
+        Transition(c.motion, 0, D3D12_RESOURCE_STATE_COPY_DEST, kSrvState)};
+    list->ResourceBarrier(4, before);
+    D3D12_TEXTURE_COPY_LOCATION dst = {}, src = {};
+    dst.Type = src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    dst.SubresourceIndex = src.SubresourceIndex = 0;  // depth plane 0, motion mip 0
+    dst.pResource = c.depth, src.pResource = depth;
+    list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    dst.pResource = c.motion, src.pResource = motion;
+    list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    list->ResourceBarrier(4, after);
+    *out = c;
+    return true;
+}
+
+// The frame a set of inputs is for: the one the next Present shows, or the one after it when that one
+// has its inputs already (the game submits a frame before presenting the previous one).
+uint32_t TargetFrame();
+sl::FrameToken* TokenFor(uint32_t frame);
+
+// The order of inputs and presents for the first frames with inputs, in the log (diagnosis).
+int g_traceLines = 0;
+void Trace(const char* what, uint32_t frame);
+
 uint32_t g_bbWidth = 0, g_bbHeight = 0;
 format g_bbFormat = format::unknown;
 
@@ -464,6 +576,7 @@ void BeforePresent() {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     if (!g_ready) return;
     if (g_holdWindow) ReleaseWindow("first frame presented");
+    if (g_tagged > 0) Trace(g_inputs.Has(g_frame) ? "present with inputs" : "present WITHOUT inputs", g_frame);
     ++g_presents;
     static uint64_t diagOffAt = 0;
     if (g_diag && g_tagged > 0 && diagOffAt == 0) diagOffAt = g_presents + 600;
@@ -473,6 +586,12 @@ void BeforePresent() {
     }
     Marker(sl::PCLMarker::eRenderSubmitEnd);
     SetFrameGeneration(g_set.mode != kOff && g_tagged > 0 && InputsSteady(g_inputs.Has(g_frame)));
+    if (g_tagged > 0 && g_presents % 600 == 0) {
+        std::string why;
+        for (const auto& [w, n] : g_tagWhy) why += Format("; %s %u", w.c_str(), n);
+        Log("frame generation: %llu presents, %llu sets of inputs%s", static_cast<unsigned long long>(g_presents.load()),
+            static_cast<unsigned long long>(g_tagged.load()), why.c_str());
+    }
     if (g_sl.dlssgGetState && g_presents % 30 == 0) {
         sl::DLSSGState st{};
         if (g_sl.dlssgGetState(sl::ViewportHandle(0), st, nullptr) == sl::Result::eOk) {
@@ -952,6 +1071,7 @@ void OnDestroyDevice(device* dev) {
     if (dev->get_api() != device_api::d3d12) return;
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     g_pending.clear();
+    ReleaseCopies();
     if (!g_ready) return;
     g_ready = false;
     g_status = "shut down";
@@ -972,21 +1092,42 @@ void OnResetList(command_list* cl) {
     g_pending.erase(cl->get_native());
 }
 
+uint32_t TargetFrame() {
+    if (!g_inputs.Has(g_frame)) return g_frame;
+    if (!g_inputs.Has(g_frame + 1)) return g_frame + 1;
+    return UINT32_MAX;
+}
+
+sl::FrameToken* TokenFor(uint32_t frame) {
+    if (frame == g_frame) return g_token;
+    sl::FrameToken* t = nullptr;
+    return g_sl.getNewFrameToken(t, &frame) == sl::Result::eOk ? t : nullptr;
+}
+
+void Trace(const char* what, uint32_t frame) {
+    if (g_traceLines >= 120) return;
+    if (++g_traceLines == 120) Log("trace: (last trace line)");
+    Log("trace: %s, frame %u (presenting frame %u, thread %lu)", what, frame, g_frame, GetCurrentThreadId());
+}
+
 void GiveInputs(const PendingInputs& p) {
     Step("GiveInputs");
-    if (g_inputs.Has(g_frame)) return void(++g_tagWhy["second set in a frame"]);
-    if (!g_token) return void(++g_tagWhy["no frame token"]);
+    const uint32_t frame = TargetFrame();
+    Trace("inputs submitted", frame);
+    if (frame == UINT32_MAX) return void(++g_tagWhy["third set before a Present, skipped"]);
+    if (frame != g_frame) ++g_tagWhy["(given to the next frame)"];
+    sl::FrameToken* token = TokenFor(frame);
+    if (!token) return void(++g_tagWhy["no frame token"]);
     Step("slSetConstants");
-    sl::Result r = g_sl.setConstants(p.constants, *g_token, sl::ViewportHandle(0));
+    sl::Result r = g_sl.setConstants(p.constants, *token, sl::ViewportHandle(0));
     if (r != sl::Result::eOk) {
         static int logged = 0;
         if (logged++ < 10) Log("frame generation: slSetConstants failed: %d", static_cast<int>(r));
         return;
     }
-    // Both in the shader-resource state from the game's barriers after its DLSS call to the end of the frame.
-    constexpr uint32_t kSrv = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-    sl::Resource depthRes(sl::ResourceType::eTex2d, p.depth, nullptr, nullptr, kSrv);
-    sl::Resource motionRes(sl::ResourceType::eTex2d, p.motion, nullptr, nullptr, kSrv);
+    // Our copies (CopyInputs), in the shader-resource state.
+    sl::Resource depthRes(sl::ResourceType::eTex2d, p.depth, nullptr, nullptr, kDepthCopyState);
+    sl::Resource motionRes(sl::ResourceType::eTex2d, p.motion, nullptr, nullptr, kSrvState);
     const sl::Extent extent{0, 0, p.rw, p.rh};
     const sl::Extent bbExtent{0, 0, g_bbWidth, g_bbHeight};
     const sl::ResourceTag tags[3] = {
@@ -994,14 +1135,14 @@ void GiveInputs(const PendingInputs& p) {
         sl::ResourceTag(&motionRes, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eValidUntilPresent, &extent),
         sl::ResourceTag(nullptr, sl::kBufferTypeBackbuffer, sl::ResourceLifecycle::eValidUntilPresent, &bbExtent)};
     Step("slSetTagForFrame");
-    r = g_sl.setTagForFrame(*g_token, sl::ViewportHandle(0), tags, g_bbWidth ? 3 : 2, nullptr);
+    r = g_sl.setTagForFrame(*token, sl::ViewportHandle(0), tags, g_bbWidth ? 3 : 2, nullptr);
     Step("slSetTagForFrame returned");
     if (r != sl::Result::eOk) {
         static int logged = 0;
         if (logged++ < 10) Log("frame generation: slSetTagForFrame failed: %d", static_cast<int>(r));
         return;
     }
-    g_inputs.Set(g_frame);
+    g_inputs.Set(frame);
     if (++g_tagged == 1) Log("frame generation: first frame tagged (%ux%u)", p.rw, p.rh);
 }
 
@@ -1066,7 +1207,11 @@ void FrameGenOnDlss(command_list* cl, ID3D12Resource* depth, ID3D12Resource* mot
     Step("camera matched");
     PendingInputs p;
     if (!BuildConstants(cam, jx, jy, rw, rh, reset, p.constants)) return void(++g_tagWhy["camera matrices"]);
-    p.depth = depth, p.motion = motion, p.rw = rw, p.rh = rh;
+    CopySet copies;
+    if (!CopyInputs(reinterpret_cast<ID3D12GraphicsCommandList*>(cl->get_native()), depth, motion, &copies))
+        return void(++g_tagWhy["copies"]);
+    p.depth = copies.depth, p.motion = copies.motion, p.rw = rw, p.rh = rh;
+    if (g_pending.count(cl->get_native())) ++g_tagWhy["two DLSS calls in one list"];
     g_pending[cl->get_native()] = p;
     Step("inputs pending");
 }

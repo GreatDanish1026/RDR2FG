@@ -122,3 +122,13 @@ decoding a GPU descriptor handle: index = handle >> 28 into its heap table, null
 created on the native device, so their GPU handles aren't ReShade's encoded ones. 0.1.5: when NGX was first
 initialized with a native device, the game's CreateFeature/EvaluateFeature get the native command list behind
 ReShade's proxy (proxy + 8 = command_list_impl, get_native()); ReShade then sees no DLSS commands.
+
+## 8. 0.1.6: first frames tagged, then most presents without inputs
+
+The camera reader works (cse029bbaa binds its tables in more than one call; param 0 b29 holds the camera after
+other CBVs). Frame generation turned on 80 ms after the first tagged frame, then paused: Streamline at a Present
+could not find depth/motion tags for that frame (inputs given to the previous frame's token). 0.1.7: inputs go
+to the frame after the next Present when the next one has its set already (as CallistoDLSS), depth plane 0 and
+motion vectors are copied right after the DLSS call into 3 rotating copies (depth plane 0 is DEPTH_READ
+there, the stencil plane DEPTH_WRITE, motion vectors shader resources), and the first 120 inputs/presents are
+traced in the log, with a summary of why presents lack inputs every 600 presents.
