@@ -650,10 +650,44 @@ void SearchJitter() {  // g_capMutex held
     g_frame.push_back(Format("---- %zu of %zu constant buffers read hold a jitter", hits, g_cbs.size()));
 }
 
+// The camera buffer found by 0.0.2's jitter search: 512 bytes in table param 28/29, a reverse-Z
+// projection at byte 128 (x scale, y scale, then jitter at 160/164 and -1 at 172). Every distinct
+// content is written whole (up to 12), in the order read, for mapping the rest of it.
+void DumpCameraBuffers() {  // g_capMutex held
+    std::unordered_set<uint32_t> seen;
+    int dumped = 0;
+    g_frame.push_back("---- camera buffers (byte 128 > 0, 148 > 0, 172 == -1), distinct contents in order:");
+    for (const CbCopy& c : g_cbs) {
+        if (c.data.size() < 64) continue;
+        const float* d = c.data.data();
+        if (!(d[32] > 0 && d[37] > 0 && d[43] == -1.0f && d[33] == 0 && d[34] == 0 && d[36] == 0)) continue;
+        if (!seen.insert(Fnv(d, c.data.size() * 4)).second) continue;
+        uint64_t lid = 0;
+        auto it = g_listIds.find(c.list);
+        if (it != g_listIds.end()) lid = it->second;
+        g_frame.push_back(Format("  CAMERA frame %d %s, list L%llu, %zu bytes:", c.frame, c.where.c_str(), lid, c.data.size() * 4));
+        for (size_t r = 0; r < c.data.size(); r += 4) {
+            std::string line = Format("    %5zu:", r * 4);
+            for (size_t k = r; k < r + 4 && k < c.data.size(); ++k) {
+                uint32_t u;
+                memcpy(&u, &d[k], 4);
+                const uint32_t e = (u >> 23) & 0xff;
+                if (u == 0) line += "              0";
+                else if (e > 60 && e < 200) line += Format(" %14.7g", d[k]);
+                else line += Format("     0x%08x", u);
+            }
+            g_frame.push_back(line);
+        }
+        if (++dumped >= 12) break;
+    }
+    g_frame.push_back(Format("---- %d camera buffers written", dumped));
+}
+
 void WriteCapture() {
     std::vector<std::string> frame;
     {
         std::lock_guard<std::mutex> lock(g_capMutex);
+        DumpCameraBuffers();
         SearchJitter();
         frame.swap(g_frame);
         g_lists.clear();

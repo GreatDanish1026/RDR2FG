@@ -47,6 +47,30 @@ Red Dead Redemption 2, Steam build (RDR2.exe 89,562,608 bytes, 2026-12-16 instal
 So the HUD-less frame for DLSS-G = `#dfc6f` right after ps1af8e6ca, run through ps8405e2ef's encode
 (dumped by 0.0.2 as RDR2FG-ps8405e2ef-ps.bin) to match the back buffer.
 
+## Probe 0.0.2 run (2026-12-16)
+
+- 11,281 CBVs read over 3 frames, all from one 128 MB upload buffer (`#63bae`, a ring: offsets change per draw).
+- **Camera buffer**: 512 bytes, descriptor-table param 29 (compute and graphics) or 28, bound for most passes
+  (first in the frame: cse029bbaa). Copies per draw with identical camera data. Layout so far
+  (floats, row-vector order as stored):
+  - 64..127: camera rotation 3x3 (rows at 64, 80, 96, w = 0), then (0,0,0,1) at 112: view without
+    translation (RAGE renders camera-relative).
+  - 128..191: jittered projection, reverse Z: (1.171876,0,0,0) (0,2.083334,0,0) (jx, jy, 1.4988e-5, -1)
+    (0,0,0.1498793,0). y/x scale = 16/9, vertical FOV ~51.3 deg, near ~0.15. Jitter in clip space:
+    byte 160 = -2*jx/W, byte 164 = +2*jy/H (jx, jy = the DLSS jitter in pixels). The jitter in the buffer
+    belongs to a DLSS call 2-3 calls after the one current at bind time (frames recorded ahead).
+  - The same jitter again at 432/436 (another projection-like block). A 256-byte buffer in param 31 (psb82aa76d)
+    shares bytes 64..191.
+  - 0..63 and 192..511: to be mapped (0.0.3 dumps whole buffers).
+- Shaders are DXBC SM 5.1 (fxc /dumpbin works; dxc doesn't).
+- ps1af8e6ca: plain copy (sample T0[90]) into the HUD target.
+- **ps8405e2ef** (HUD target -> back buffer): sample T2[91]; optional sRGB-style decode (CB1[18][0].w/z,
+  [2].w, [3].xyz); optional 3D LUT T3[111] (CB1[18][4].x, with a log or PQ shaper from CB0[17][8]);
+  BT.709 -> BT.2020 (0.627404 0.329282 0.043314 / 0.069097 0.919540 0.011361 / 0.016392 0.088013 0.895595);
+  times CB1[18][0].x, divided by CB1[18][3].w (nits scale, 10000 for PQ); PQ encode (m1 0.159302, m2 78.84375,
+  c1 0.835938, c2 18.851562, c3 18.6875); optional blue-noise dither (CB0[17][2]). The HUD-less copy needs the
+  same encode (same constants) for DLSS-G.
+
 ## Open questions for the probe (0.0.1)
 
 1. Do the game's DLSS calls reach `_nvngx.dll`'s exports? (log: `NGX EvaluateFeature`, caller module)
