@@ -107,6 +107,8 @@ crash handler faulting after it. ScriptHook (1.9 Tester) polls `FindWindowA("sga
 Redemption 2")` with Sleep; once the window exists it scans patterns and dereferences the game's
 IDXGISwapChain global (then hooks vtable slot 8, Present). The game creates the window just before the
 swapchain; Streamline's start takes about 3 s (CallistoDLSS sl.log: plugins mapped at 1.4 s, ready at 3.3 s),
-so the global is still null. 0.1.2: while frame generation is enabled, FindWindow* (A/W/ExA/ExW, MinHook)
+so the global is still null. 0.1.2 hooked FindWindow* (A/W/ExA/ExW, MinHook) in the add-on, but ReShade unloads the
+add-on between the game's startup test devices and the game registered sgaWindow in such a gap, so ScriptHook
+still found it. 0.1.3 moves the hooks to RDR2FG-WindowHold.dll (pinned, never unloaded): while frame generation is enabled,
 for that class or title from any module but RDR2.exe returns null from add-on load until the first
 Present through Streamline (or Streamline fails, or 120 s).

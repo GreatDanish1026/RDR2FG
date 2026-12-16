@@ -40,11 +40,26 @@ cmd /c $cmd
 if ($LASTEXITCODE) { throw "build failed" }
 Write-Host "Built $addon"
 
+# RDR2FG-WindowHold.dll (src\windowhold.cpp): loaded by the add-on, never unloaded.
+$hold = "$root\bin\RDR2FG-WindowHold.dll"
+$holdObj = "$obj\hold"
+New-Item -ItemType Directory -Force $holdObj | Out-Null
+$cmd = @(
+    "call `"$vcvars`" >nul",
+    ("cl /nologo /std:c++17 /O2 /EHsc /MT /W3 /I `"$root\third_party\minhook\include`" " +
+     "/Fo`"$holdObj\\`" `"$root\src\windowhold.cpp`" $minhook user32.lib " +
+     "/link /DLL /OUT:`"$hold`" /PDB:`"$holdObj\RDR2FG-WindowHold.pdb`" /DEBUG")
+) -join " && "
+cmd /c $cmd
+if ($LASTEXITCODE) { throw "build failed" }
+Write-Host "Built $hold"
+
 if ($Install) {
     if (-not (Test-Path "$GameBin\$exe")) { throw "$exe not found in $GameBin (pass -GameBin)" }
     if (Get-Process RDR2 -ErrorAction SilentlyContinue) { throw "Close the game first." }
     Copy-Item $addon $GameBin -Force
-    Write-Host "Installed $addon to $GameBin"
+    Copy-Item $hold $GameBin -Force
+    Write-Host "Installed $addon and $(Split-Path $hold -Leaf) to $GameBin"
     # NVIDIA's Streamline 2.14.16 runtime (frame generation) in RDR2's folder\streamline: bin\x64 of
     # NVIDIA's Streamline SDK release, copied to third_party\streamline\bin\x64 (not in the repository).
     $sl = "$root\third_party\streamline\bin\x64"

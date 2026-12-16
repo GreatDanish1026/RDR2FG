@@ -49,7 +49,6 @@
 
 #include "common.hpp"
 #include "version.h"
-#include <MinHook.h>
 #include "../third_party/reshade/utils/descriptor_tracking.hpp"
 
 using namespace reshade::api;
@@ -132,9 +131,7 @@ uint32_t g_missingHistory = ~0u, g_untagged = 0, g_pauseLogs = 0;
 bool g_inputsSteady = false;
 sl::DLSSGState g_state{};
 std::atomic<bool> g_diag{false};  // crash diagnostics on (see OnException)
-std::atomic<bool> g_holdWindow{false};  // see HookFindWindow
-std::atomic<ULONGLONG> g_holdSince{0};
-std::atomic<int> g_heldCalls{0};
+std::atomic<bool> g_holdWindow{false};  // see HoldWindow
 void ReleaseWindow(const char* why);
 bool g_gameReflexOn = false;  // system.xml says the game's own Reflex is on
 
@@ -664,106 +661,30 @@ bool HookFactory(std::string& error) {
 
 // ---------------------------------------------------------------- holding back the game window
 
-// ScriptHookRDR2 polls FindWindowA("sgaWindow", "Red Dead Redemption 2") and, as soon as the window
-// exists, reads the game's swapchain pointer and hooks its Present. The game creates the window
-// just before the swapchain; Streamline's start (about 3 s, inside the swapchain creation) left the
-// pointer null and ScriptHook crashed (0.1.0). So while Streamline starts, and until the first frame
-// is presented, FindWindow for the game window from any module but RDR2.exe finds nothing.
+// RDR2FG-WindowHold.dll (src/windowhold.cpp) hides the game window from other mods' FindWindow from the
+// first load until the first frame is presented: ScriptHookRDR2 reads the game's swapchain pointer as
+// soon as it finds the window, and Streamline's start leaves it null for seconds (docs/FINDINGS.md 6).
+// It's a separate DLL because ReShade unloads this add-on between the game's startup test devices.
+using HoldFn = int (*)(unsigned int);
+using ReleaseFn = int (*)();
+ReleaseFn g_releaseWindow = nullptr;
 
-using FindWindowAFn = HWND(WINAPI*)(LPCSTR, LPCSTR);
-using FindWindowWFn = HWND(WINAPI*)(LPCWSTR, LPCWSTR);
-using FindWindowExAFn = HWND(WINAPI*)(HWND, HWND, LPCSTR, LPCSTR);
-using FindWindowExWFn = HWND(WINAPI*)(HWND, HWND, LPCWSTR, LPCWSTR);
-FindWindowAFn o_FindWindowA = nullptr;
-FindWindowWFn o_FindWindowW = nullptr;
-FindWindowExAFn o_FindWindowExA = nullptr;
-FindWindowExWFn o_FindWindowExW = nullptr;
-void* g_windowHookTargets[4] = {};
-
-bool FromGameExe(void* ret) {
-    HMODULE mod = nullptr;
-    return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                              static_cast<LPCWSTR>(ret), &mod) &&
-           mod == GetModuleHandleW(nullptr);
+void HoldWindow() {
+    HMODULE m = LoadLibraryW((ExeDir() + L"RDR2FG-WindowHold.dll").c_str());
+    auto hold = m ? reinterpret_cast<HoldFn>(GetProcAddress(m, "HoldGameWindow")) : nullptr;
+    g_releaseWindow = m ? reinterpret_cast<ReleaseFn>(GetProcAddress(m, "ReleaseGameWindow")) : nullptr;
+    if (!hold || !g_releaseWindow) {
+        Log("frame generation: RDR2FG-WindowHold.dll missing: mods like ScriptHookRDR2 may crash while Streamline starts");
+        return;
+    }
+    const int r = hold(120000);
+    if (r >= 0) Log("frame generation: game window hidden from other mods until the first frame (%d of 4 hooks)", r);
+    g_holdWindow = true;
 }
 
 void ReleaseWindow(const char* why) {
-    if (!g_holdWindow.exchange(false)) return;
-    Log("frame generation: game window visible to other mods again (%s; %d lookups held back)", why, g_heldCalls.load());
-}
-
-bool Holding() {
-    if (!g_holdWindow) return false;
-    if (GetTickCount64() - g_holdSince > 120000) {
-        ReleaseWindow("120 s passed");
-        return false;
-    }
-    return true;
-}
-
-template <typename C>
-bool IsGameWindow(const C* cls, const C* name) {
-    auto eq = [](const C* a, const char* b) {
-        if (!a || reinterpret_cast<uintptr_t>(a) <= 0xffff) return false;  // null or a class atom
-        for (; *a && *b; ++a, ++b)
-            if ((*a | 0x20) != (*b | 0x20)) return false;
-        return *a == 0 && *b == 0;
-    };
-    return eq(cls, "sgaWindow") || eq(name, "Red Dead Redemption 2");
-}
-
-void NoteHeld(void* ret) {
-    if (g_heldCalls++ == 0) {
-        char w[160] = "?";
-        HMODULE mod = nullptr;
-        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                               static_cast<LPCSTR>(ret), &mod))
-            GetModuleFileNameA(mod, w, sizeof(w));
-        Log("frame generation: held back a lookup of the game window from %s until the swapchain is ready", w);
-    }
-    SetLastError(ERROR_SUCCESS);
-}
-
-HWND WINAPI D_FindWindowA(LPCSTR cls, LPCSTR name) {
-    if (Holding() && IsGameWindow(cls, name) && !FromGameExe(_ReturnAddress())) return NoteHeld(_ReturnAddress()), nullptr;
-    return o_FindWindowA(cls, name);
-}
-HWND WINAPI D_FindWindowW(LPCWSTR cls, LPCWSTR name) {
-    if (Holding() && IsGameWindow(cls, name) && !FromGameExe(_ReturnAddress())) return NoteHeld(_ReturnAddress()), nullptr;
-    return o_FindWindowW(cls, name);
-}
-HWND WINAPI D_FindWindowExA(HWND parent, HWND after, LPCSTR cls, LPCSTR name) {
-    if (Holding() && IsGameWindow(cls, name) && !FromGameExe(_ReturnAddress())) return NoteHeld(_ReturnAddress()), nullptr;
-    return o_FindWindowExA(parent, after, cls, name);
-}
-HWND WINAPI D_FindWindowExW(HWND parent, HWND after, LPCWSTR cls, LPCWSTR name) {
-    if (Holding() && IsGameWindow(cls, name) && !FromGameExe(_ReturnAddress())) return NoteHeld(_ReturnAddress()), nullptr;
-    return o_FindWindowExW(parent, after, cls, name);
-}
-
-void HookFindWindow() {
-    HMODULE user32 = GetModuleHandleW(L"user32.dll");
-    if (!user32) user32 = LoadLibraryW(L"user32.dll");
-    const char* names[4] = {"FindWindowA", "FindWindowW", "FindWindowExA", "FindWindowExW"};
-    void* detours[4] = {reinterpret_cast<void*>(&D_FindWindowA), reinterpret_cast<void*>(&D_FindWindowW),
-                        reinterpret_cast<void*>(&D_FindWindowExA), reinterpret_cast<void*>(&D_FindWindowExW)};
-    void** originals[4] = {reinterpret_cast<void**>(&o_FindWindowA), reinterpret_cast<void**>(&o_FindWindowW),
-                           reinterpret_cast<void**>(&o_FindWindowExA), reinterpret_cast<void**>(&o_FindWindowExW)};
-    int ok = 0;
-    for (int i = 0; i < 4; ++i) {
-        void* target = GetProcAddress(user32, names[i]);
-        if (!target) continue;
-        MH_STATUS s = MH_CreateHook(target, detours[i], originals[i]);
-        if (s == MH_OK) s = MH_EnableHook(target);
-        if (s == MH_OK) g_windowHookTargets[i] = target, ++ok;
-        else Log("frame generation: hooking %s failed: %s", names[i], MH_StatusToString(s));
-    }
-    if (ok != 4) Log("frame generation: %d of 4 FindWindow hooks", ok);
-}
-
-void UnhookFindWindow() {
-    for (void*& t : g_windowHookTargets)
-        if (t) MH_DisableHook(t), MH_RemoveHook(t), t = nullptr;
+    if (!g_holdWindow.exchange(false) || !g_releaseWindow) return;
+    Log("frame generation: game window visible to other mods again (%s; %d lookups held back)", why, g_releaseWindow());
 }
 
 // ---------------------------------------------------------------- crash diagnostics
@@ -1092,9 +1013,7 @@ void RegisterFrameGen() {
     g_set.enabled = g_set.mode != kOff;
     if (g_set.enabled) {
         Log("frame generation: DLSS %s", kModeNames[g_set.mode]);
-        g_holdSince = GetTickCount64();
-        g_holdWindow = true;
-        HookFindWindow();
+        HoldWindow();
     }
     ReadGameReflex();
     reshade::register_event<reshade::addon_event::init_device>(&OnInitDevice);
@@ -1118,7 +1037,6 @@ void UnregisterFrameGen() {
     reshade::unregister_event<reshade::addon_event::init_pipeline>(&OnInitPipeline);
     reshade::unregister_event<reshade::addon_event::bind_pipeline>(&OnBindPipelineCam);
     reshade::unregister_event<reshade::addon_event::bind_descriptor_tables>(&OnBindTablesCam);
-    UnhookFindWindow();
     Unpatch();
 }
 
