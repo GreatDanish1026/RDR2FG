@@ -31,6 +31,7 @@
 
 #include "common.hpp"
 #include "version.h"
+#include "../third_party/reshade/utils/descriptor_tracking.hpp"
 
 extern "C" __declspec(dllexport) const char* NAME = RD_PRODUCT;
 extern "C" __declspec(dllexport) const char* DESCRIPTION =
@@ -41,7 +42,7 @@ namespace {
 using namespace reshade::api;
 
 constexpr int kCaptureHotkey = VK_F10;
-constexpr int kCaptureFrames = 2;
+constexpr int kCaptureFrames = 3;
 
 // ---------------------------------------------------------------- logging
 
@@ -113,6 +114,36 @@ struct PipeInfo {
 
 std::mutex g_pipeMutex;
 std::unordered_map<uint64_t, PipeInfo> g_pipes;
+
+// Bytecode of the passes around the HUD, written once next to the exe for reading their maths:
+// ps8405e2ef (HUD target -> PQ back buffer), ps1af8e6ca (scene -> HUD target), psa8b56269 (before it).
+const uint32_t kDumpShaders[] = {0x8405e2ef, 0x1af8e6ca, 0xa8b56269};
+std::unordered_set<uint32_t> g_dumpedShaders;
+
+void DumpShader(const PipeInfo& info, const pipeline_subobject* subobjects, uint32_t count) {
+    bool want = false;
+    for (uint32_t id : kDumpShaders) want |= id == info.id;
+    if (!want || info.kind != 'p') return;
+    {
+        std::lock_guard<std::mutex> lock(g_pipeMutex);
+        if (!g_dumpedShaders.insert(info.id).second) return;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        const pipeline_subobject& so = subobjects[i];
+        if (!so.data || !so.count) continue;
+        const char* kind = so.type == pipeline_subobject_type::pixel_shader ? "ps" : so.type == pipeline_subobject_type::vertex_shader ? "vs" : nullptr;
+        if (!kind) continue;
+        const shader_desc& d = *static_cast<const shader_desc*>(so.data);
+        if (!d.code || !d.code_size) continue;
+        wchar_t name[64];
+        swprintf(name, 64, L"RDR2FG-ps%08x-%hs.bin", info.id, kind);
+        if (FILE* f = _wfopen((g_exeDir + name).c_str(), L"wb")) {
+            fwrite(d.code, 1, d.code_size, f);
+            fclose(f);
+            Log("dumped %ls (%zu bytes)", name, d.code_size);
+        }
+    }
+}
 std::atomic<uint64_t> g_pipeCount{0};
 
 void OnInitPipeline(device*, pipeline_layout, uint32_t count, const pipeline_subobject* subobjects, pipeline pipe) {
@@ -128,6 +159,7 @@ void OnInitPipeline(device*, pipeline_layout, uint32_t count, const pipeline_sub
     }
     if (info.kind == '?') return;
     ++g_pipeCount;
+    DumpShader(info, subobjects, count);
     std::lock_guard<std::mutex> lock(g_pipeMutex);
     g_pipes[pipe.handle] = info;
 }
@@ -269,6 +301,27 @@ constexpr uint64_t kCbReadMax = 4096;
 
 bool Recording() { return g_capture.load(std::memory_order_relaxed) == Capture::Recording; }
 
+// Upload-heap buffers alive now: descriptor tables keep descriptors of freed buffers, and reading
+// a freed one would crash, so only these are read.
+std::mutex g_liveMutex;
+std::unordered_set<uint64_t> g_liveUpload;
+
+void OnInitResource(device*, const resource_desc& d, const subresource_data*, resource_usage, resource r) {
+    if (d.type != resource_type::buffer || d.heap != memory_heap::upload) return;
+    std::lock_guard<std::mutex> lock(g_liveMutex);
+    g_liveUpload.insert(r.handle);
+}
+
+void OnDestroyResource(device*, resource r) {
+    std::lock_guard<std::mutex> lock(g_liveMutex);
+    g_liveUpload.erase(r.handle);
+}
+
+bool LiveUpload(resource r) {
+    std::lock_guard<std::mutex> lock(g_liveMutex);
+    return g_liveUpload.count(r.handle) != 0;
+}
+
 ListLog& List(command_list* cl) {  // g_capMutex held
     auto it = g_lists.find(cl->get_native());
     if (it != g_lists.end()) return it->second;
@@ -335,7 +388,7 @@ void OnBindPipeline(command_list* cl, pipeline_stage stages, pipeline pipe) {
     Touch(cl);
     const PipeInfo p = Pipe(pipe);
     const std::string name = PipeName(p);
-    const bool compute = (stages & pipeline_stage::compute_shader) != 0;
+    const bool compute = p.kind == 'c' || (p.kind == '?' && stages == pipeline_stage::compute_shader);
     std::lock_guard<std::mutex> lock(g_capMutex);
     ListLog& l = List(cl);
     if (compute) {
@@ -388,7 +441,7 @@ bool OnExecuteIndirect(command_list* cl, indirect_command type, resource, uint64
 // Reads a root constant buffer once per frame (by buffer and offset) for the jitter search.
 void CopyConstants(command_list* cl, const char* stage, uint32_t param, const buffer_range& b) {
     device* dev = cl->get_device();
-    if (!b.buffer.handle) return;
+    if (!b.buffer.handle || !LiveUpload(b.buffer)) return;
     const resource_desc d = dev->get_resource_desc(b.buffer);
     if (d.type != resource_type::buffer || b.offset >= d.buffer.size || d.heap != memory_heap::upload) return;
     const std::string key = Format("%llx+%llu", b.buffer.handle, b.offset);
@@ -406,8 +459,8 @@ void CopyConstants(command_list* cl, const char* stage, uint32_t param, const bu
     memcpy(c.data.data(), data, c.data.size() * 4);
     dev->unmap_buffer_region(b.buffer);
     c.list = cl->get_native();
-    c.where = Format("%s +%llu (%s param %u)", Describe(dev, b.buffer).c_str(), b.offset, stage, param);
     std::lock_guard<std::mutex> lock(g_capMutex);
+    c.where = Format("%s +%llu (%s param %u, %s)", Describe(dev, b.buffer).c_str(), b.offset, stage, param, List(cl).pipe.c_str());
     c.frame = g_frameIndex;
     g_cbBytes += c.data.size() * 4;
     g_cbs.push_back(std::move(c));
@@ -446,6 +499,35 @@ void OnPushDescriptors(command_list* cl, shader_stage stages, pipeline_layout, u
         }
     }
     Add(cl, s);
+}
+
+// RAGE binds its constant buffers through descriptor tables: every CBV in the bound tables is read
+// (once per frame per buffer and offset) for the jitter search.
+void OnBindTables(command_list* cl, shader_stage stages, pipeline_layout layout, uint32_t first, uint32_t count,
+                  const descriptor_table* tables, uint32_t, const uint32_t*) {
+    if (!Recording()) return;
+    Touch(cl);
+    device* dev = cl->get_device();
+    descriptor_tracking* dt = dev->get_private_data<descriptor_tracking>();
+    if (!dt) return;
+    const char* st = (stages & shader_stage::compute) != 0 ? "cs table" : "gfx table";
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!tables[i].handle) continue;
+        const pipeline_layout_param p = dt->get_pipeline_layout_param(layout, first + i);
+        if (p.type != pipeline_layout_param_type::descriptor_table || !p.descriptor_table.ranges) continue;
+        for (uint32_t r = 0; r < p.descriptor_table.count; ++r) {
+            const descriptor_range& range = p.descriptor_table.ranges[r];
+            if (range.type != descriptor_type::constant_buffer) continue;
+            const uint32_t n = range.count > 16 ? 16 : range.count;
+            for (uint32_t k = 0; k < n; ++k) {
+                descriptor_heap heap = {0};
+                uint32_t offset = 0;
+                dev->get_descriptor_heap_offset(tables[i], range.binding + k, 0, &heap, &offset);
+                const buffer_range b = dt->get_buffer_range(heap, offset);
+                if (b.buffer.handle) CopyConstants(cl, st, (first + i) * 100 + range.dx_register_index + k, b);
+            }
+        }
+    }
 }
 
 void OnPushConstants(command_list* cl, shader_stage stages, pipeline_layout, uint32_t param, uint32_t first, uint32_t count,
@@ -506,29 +588,34 @@ bool OnResolve(command_list* cl, resource src, uint32_t, const subresource_box*,
     return false;
 }
 
-// The frame's DLSS jitter in the constant buffers read this frame: the camera's projection matrix
-// (or a jitter vector next to it) carries it, in pixels or in clip space.
-void SearchJitter(int frame) {
-    float jx, jy;
-    uint32_t w, h;
-    if (!rd::NgxLastJitter(&jx, &jy, &w, &h) || !w || !h) {
+// The DLSS jitter in the constant buffers read during the capture: the camera's projection matrix
+// (or a jitter vector next to it) carries it, in pixels or in clip space. The game records a frame
+// while the one before is still being drawn, so every jitter of the last few DLSS calls is tried.
+void SearchJitter() {  // g_capMutex held
+    std::vector<rd::Jitter> js = rd::NgxRecentJitters();
+    if (js.empty()) {
         g_frame.push_back("---- jitter search: no DLSS call seen");
         return;
     }
     struct Cand {
         float v;
-        const char* what;
+        std::string what;
     };
-    const Cand cands[] = {
-        {jx, "jitter x px"},           {-jx, "-jitter x px"},           {jy, "jitter y px"},           {-jy, "-jitter y px"},
-        {2 * jx / w, "jitter x clip"}, {-2 * jx / w, "-jitter x clip"}, {2 * jy / h, "jitter y clip"}, {-2 * jy / h, "-jitter y clip"},
-        {jx / w, "jitter x uv"},       {-jx / w, "-jitter x uv"},       {jy / h, "jitter y uv"},       {-jy / h, "-jitter y uv"},
-    };
-    g_frame.push_back(Format("---- jitter search, frame %d: DLSS jitter %.6f,%.6f px at %ux%u (clip %.8f,%.8f)", frame, jx, jy, w, h,
-                             2 * jx / w, 2 * jy / h));
+    std::vector<Cand> cands;
+    for (size_t j = 0; j < js.size(); ++j) {
+        const rd::Jitter& J = js[j];
+        if (!J.w || !J.h) continue;
+        g_frame.push_back(Format("---- jitter J%zu (DLSS call %llu): %.6f,%.6f px at %ux%u, clip %.8f,%.8f", j,
+                                 static_cast<unsigned long long>(J.call), J.x, J.y, J.w, J.h, 2 * J.x / J.w, 2 * J.y / J.h));
+        const float vals[] = {J.x, J.y, 2 * J.x / J.w, 2 * J.y / J.h, J.x / J.w, J.y / J.h};
+        const char* names[] = {"x px", "y px", "x clip", "y clip", "x uv", "y uv"};
+        for (int k = 0; k < 6; ++k) {
+            cands.push_back({vals[k], Format("J%zu %s", j, names[k])});
+            cands.push_back({-vals[k], Format("J%zu -%s", j, names[k])});
+        }
+    }
     size_t hits = 0;
     for (const CbCopy& c : g_cbs) {
-        if (c.frame != frame) continue;
         std::string found;
         size_t firstHit = SIZE_MAX;
         for (size_t i = 0; i < c.data.size(); ++i) {
@@ -537,7 +624,7 @@ void SearchJitter(int frame) {
             for (const Cand& k : cands) {
                 if (std::fabs(k.v) < 1e-6f) continue;
                 if (std::fabs(v - k.v) <= std::fabs(k.v) * 1e-3f) {
-                    found += Format(" [%zu bytes: %s]", i * 4, k.what);
+                    found += Format(" [%zu bytes: %s]", i * 4, k.what.c_str());
                     if (firstHit == SIZE_MAX) firstHit = i;
                 }
             }
@@ -547,28 +634,27 @@ void SearchJitter(int frame) {
         uint64_t lid = 0;
         auto it = g_listIds.find(c.list);
         if (it != g_listIds.end()) lid = it->second;
-        g_frame.push_back(Format("  %s, list L%llu:%s", c.where.c_str(), lid, found.c_str()));
-        // The 64-byte block around the first hit and the one before (a 4x4 matrix), as floats.
+        g_frame.push_back(Format("  frame %d %s, list L%llu, %zu bytes:%s", c.frame, c.where.c_str(), lid, c.data.size() * 4, found.c_str()));
+        // The 64-byte block holding the first hit and the one before (a 4x4 matrix), as floats.
         const size_t start = firstHit >= 16 ? (firstHit / 16) * 16 - 16 : 0;
         for (size_t r = start; r < start + 32 && r < c.data.size(); r += 4) {
             std::string line = Format("    %5zu:", r * 4);
             for (size_t k = r; k < r + 4 && k < c.data.size(); ++k) line += Format(" %14.7g", c.data[k]);
             g_frame.push_back(line);
         }
-        if (hits >= 200) {
-            g_frame.push_back("  (stopped at 200 buffers)");
+        if (hits >= 300) {
+            g_frame.push_back("  (stopped at 300 buffers)");
             break;
         }
     }
-    size_t n = 0;
-    for (const CbCopy& c : g_cbs) n += c.frame == frame;
-    g_frame.push_back(Format("---- %zu of %zu constant buffers read this frame hold the jitter", hits, n));
+    g_frame.push_back(Format("---- %zu of %zu constant buffers read hold a jitter", hits, g_cbs.size()));
 }
 
 void WriteCapture() {
     std::vector<std::string> frame;
     {
         std::lock_guard<std::mutex> lock(g_capMutex);
+        SearchJitter();
         frame.swap(g_frame);
         g_lists.clear();
         g_cbs.clear();
@@ -671,7 +757,6 @@ void OnPresent(command_queue*, swapchain* sc, const rect*, const rect*, uint32_t
             std::lock_guard<std::mutex> lock(g_capMutex);
             g_frame.push_back(Format("==== PRESENT (back buffer %s, %s), %d more", Describe(sc->get_device(), back).c_str(),
                                      ColorSpaceName(cs), g_framesLeft - 1));
-            SearchJitter(g_frameIndex);
             ++g_frameIndex;
         }
         if (--g_framesLeft <= 0) {
@@ -757,6 +842,10 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
             g_loadTick = GetTickCount64();
             OpenLog();
             rd::InstallNgxHooks();
+            descriptor_tracking::register_events();
+            reshade::register_event<reshade::addon_event::init_resource>(&OnInitResource);
+            reshade::register_event<reshade::addon_event::destroy_resource>(&OnDestroyResource);
+            reshade::register_event<reshade::addon_event::bind_descriptor_tables>(&OnBindTables);
             reshade::register_event<reshade::addon_event::init_device>(&OnInitDevice);
             reshade::register_event<reshade::addon_event::init_swapchain>(&OnInitSwapchain);
             reshade::register_event<reshade::addon_event::init_pipeline>(&OnInitPipeline);
@@ -783,6 +872,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
             break;
         case DLL_PROCESS_DETACH:
             rd::RemoveNgxHooks();
+            descriptor_tracking::unregister_events();
             reshade::unregister_addon(module);
             if (g_log) fclose(g_log);
             break;

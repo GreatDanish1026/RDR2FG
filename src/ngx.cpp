@@ -64,6 +64,7 @@ std::vector<std::string> g_jitterSeq;  // first jitter values, to see the sequen
 float g_jitterX = 0, g_jitterY = 0;
 uint32_t g_renderW = 0, g_renderH = 0;
 bool g_haveJitter = false;
+std::vector<rd::Jitter> g_recentJitters;
 
 thread_local int t_depth = 0;         // our detours nest when the exe's hook calls the driver's
 thread_local bool t_inEvaluate = false;
@@ -312,6 +313,8 @@ NVSDK_NGX_Result D_Evaluate(ID3D12GraphicsCommandList* cl, const NVSDK_NGX_Handl
         g_renderW = sw ? sw : w;
         g_renderH = sh ? sh : h2;
         g_haveJitter = true;
+        g_recentJitters.push_back({n, jx, jy, g_renderW, g_renderH});
+        if (g_recentJitters.size() > 8) g_recentJitters.erase(g_recentJitters.begin());
         if (g_jitterSeq.size() < 32) g_jitterSeq.push_back(rd::Format("%.4f,%.4f", jx, jy));
         if (g_jitterSeq.size() == 32) {
             std::string s;
@@ -497,6 +500,11 @@ bool NgxEventOnThisThread(command_list* cl) {
         CaptureNote(cl, m);
     }
     return true;
+}
+
+std::vector<Jitter> NgxRecentJitters() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return g_recentJitters;
 }
 
 bool NgxLastJitter(float* x, float* y, uint32_t* w, uint32_t* h) {

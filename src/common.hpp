@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace reshade::api {
 struct device;
@@ -39,5 +40,11 @@ std::string NgxHeadline();
 // The last DLSS jitter, in pixels, and render size: the frame capture looks for them in constant
 // buffers (the camera's projection matrix carries the jitter).
 bool NgxLastJitter(float* x, float* y, uint32_t* w, uint32_t* h);
+struct Jitter {
+    uint64_t call;
+    float x, y;
+    uint32_t w, h;
+};
+std::vector<Jitter> NgxRecentJitters();  // the last 8 DLSS calls' jitter
 
 }  // namespace rd
