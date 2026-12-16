@@ -71,6 +71,25 @@ So the HUD-less frame for DLSS-G = `#dfc6f` right after ps1af8e6ca, run through 
   c1 0.835938, c2 18.851562, c3 18.6875); optional blue-noise dither (CB0[17][2]). The HUD-less copy needs the
   same encode (same constants) for DLSS-G.
 
+## Probe 0.0.3 run (2026-12-16, camera turning) - camera buffer map
+
+Bound first in the frame for cse029bbaa (compute, table param 29); per-draw copies for every pass. Row-vector
+matrices (v * M), as stored:
+
+| bytes | content |
+|---|---|
+| 0..63 | world of the draw, camera-relative (full-screen passes: identity + camera position at 48) |
+| 64..127 | view rotation (camera-relative view: no translation) |
+| 128..191 | jittered projection, reverse Z, near changes per frame (0.137..0.140); jitter at 160/164 = (-2jx/W, +2jy/H) |
+| 192..255 | inverse view rotation (transpose of 64) |
+| **256..271** | **camera world position** (x, y, z, 1) |
+| 272..511 | pass-specific. Object draws (ps6643ad43, ps112875a4, ...): previous world 272, previous view rotation 336 with camera delta at 384, previous projection 400, ...; cse029bbaa: another camera block (view 320, projection with the NEXT DLSS jitter at 384, inverse 448) |
+
+Plan for frame generation: read the camera from cse029bbaa's buffer (layout checked: [172] == -1,
+[128] > 0, [148] > 0), key it by its jitter, and at each DLSS evaluate take the camera whose jitter matches
+the call's. View = translate(-pos) * rotation(64); projection = 128 with 160/164 zeroed (unjittered); previous
+frame kept by us -> clipToPrevClip / prevClipToClip, as in CallistoDLSS.
+
 ## Open questions for the probe (0.0.1)
 
 1. Do the game's DLSS calls reach `_nvngx.dll`'s exports? (log: `NGX EvaluateFeature`, caller module)
