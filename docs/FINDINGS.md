@@ -112,3 +112,13 @@ add-on between the game's startup test devices and the game registered sgaWindow
 still found it. 0.1.3 moves the hooks to RDR2FG-WindowHold.dll (pinned, never unloaded): while frame generation is enabled,
 for that class or title from any module but RDR2.exe returns null from add-on load until the first
 Present through Streamline (or Streamline fails, or 120 s).
+
+## 7. 0.1.4 crash in the world: NGX initialized on the native device
+
+With frame generation on, Streamline starts NGX (Init_ProjectID from sl.common) with the native D3D12
+device before the game's Init_Ext, which passes ReShade's proxy device. The game's first DLSS evaluate in the
+world then crashed in ReShade: NGX's DLSS snippet -> dxgi.dll+0x124f15 (ReShade's command list proxy
+decoding a GPU descriptor handle: index = handle >> 28 into its heap table, null). NGX's descriptor heaps were
+created on the native device, so their GPU handles aren't ReShade's encoded ones. 0.1.5: when NGX was first
+initialized with a native device, the game's CreateFeature/EvaluateFeature get the native command list behind
+ReShade's proxy (proxy + 8 = command_list_impl, get_native()); ReShade then sees no DLSS commands.

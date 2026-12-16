@@ -166,6 +166,50 @@ ReleaseFn o_Release[2];
 
 const char* Where(int k) { return k ? "exe" : "driver"; }
 
+// Which device NGX was first initialized with: 1 ReShade's proxy (the game's, as without frame
+// generation), 2 a native one (Streamline's, which starts NGX before the game when frame generation
+// is on). With a native device, NGX's DLSS creates its descriptor heaps natively, and their GPU
+// handles crash ReShade's command list proxy (0.1.4: dxgi.dll+0x124f15 decoding a handle it never
+// made). Then the game's DLSS calls get the native command list behind ReShade's proxy.
+std::atomic<int> g_ngxDevice{0};
+std::atomic<uint64_t> g_unwrapped{0};
+
+bool InReShade(const void* obj) {
+    if (!obj) return false;
+    HMODULE mod = nullptr;
+    const void* vtable = *static_cast<const void* const*>(obj);
+    return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                              static_cast<LPCWSTR>(vtable), &mod) &&
+           mod == reshade::internal::get_reshade_module_handle();
+}
+
+void NoteInitDevice(uintptr_t device) {
+    if (!device || g_ngxDevice != 0) return;
+    int expected = 0;
+    const int kind = InReShade(reinterpret_cast<void*>(device)) ? 1 : 2;
+    if (g_ngxDevice.compare_exchange_strong(expected, kind))
+        rd::Log("NGX first initialized with %s device: %s", kind == 1 ? "ReShade's" : "a native",
+                kind == 1 ? "the game's DLSS calls go through ReShade" : "the game's DLSS calls get native command lists");
+}
+
+// ReShade's D3D12GraphicsCommandList proxy: ID3D12GraphicsCommandList10 at +0, then
+// reshade::d3d12::command_list_impl at +8 (whose vtable is in ReShade too).
+ID3D12GraphicsCommandList* Unwrap(ID3D12GraphicsCommandList* cl, command_list** api) {
+    if (api) *api = nullptr;
+    if (g_ngxDevice != 2 || !InReShade(cl)) return cl;
+    command_list* impl = reinterpret_cast<command_list*>(reinterpret_cast<char*>(cl) + 8);
+    if (!InReShade(impl)) {
+        static bool logged = false;
+        if (!logged) logged = true, rd::Log("NGX: ReShade's command list layout isn't as expected: not unwrapped");
+        return cl;
+    }
+    auto* native = reinterpret_cast<ID3D12GraphicsCommandList*>(impl->get_native());
+    if (!native || native == cl || InReShade(native)) return cl;
+    if (g_unwrapped++ == 0) rd::Log("NGX: first game DLSS call on the native command list %p (ReShade's %p)", native, cl);
+    if (api) *api = impl;
+    return native;
+}
+
 template <int K>
 uintptr_t D_Init(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d, uintptr_t e, uintptr_t f) {
     if (t_depth == 0) {
@@ -174,6 +218,7 @@ uintptr_t D_Init(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d, uintptr_t e
         rd::Log("NGX D3D12_Init (%s): app id %llu, data path \"%s\", device %p, from %s", Where(K),
                 static_cast<unsigned long long>(a), path, reinterpret_cast<void*>(c), CallerModule(_ReturnAddress()).c_str());
     }
+    NoteInitDevice(c);
     ++t_depth;
     const uintptr_t r = o_Init[K](a, b, c, d, e, f);
     --t_depth;
@@ -192,6 +237,7 @@ uintptr_t D_InitExt(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d, uintptr_
         std::lock_guard<std::mutex> lock(g_mutex);
         g_initInfo = rd::Format("Init_Ext app id %llu, SDK 0x%llx", static_cast<unsigned long long>(a), static_cast<unsigned long long>(d));
     }
+    NoteInitDevice(c);
     ++t_depth;
     const uintptr_t r = o_InitExt[K](a, b, c, d, e, f);
     --t_depth;
@@ -208,6 +254,7 @@ uintptr_t D_InitProject(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d, uint
         std::lock_guard<std::mutex> lock(g_mutex);
         g_initInfo = rd::Format("Init_ProjectID \"%s\"", a ? reinterpret_cast<const char*>(a) : "");
     }
+    NoteInitDevice(e);
     ++t_depth;
     const uintptr_t r = o_InitProject[K](a, b, c, d, e, f);
     --t_depth;
@@ -237,6 +284,7 @@ template <int K>
 NVSDK_NGX_Result D_Create(ID3D12GraphicsCommandList* cl, NVSDK_NGX_Feature feature, const NVSDK_NGX_Parameter* p,
                           NVSDK_NGX_Handle** out) {
     const bool outer = t_depth == 0;
+    if (outer) cl = Unwrap(cl, nullptr);
     ++t_depth;
     const NVSDK_NGX_Result r = o_Create[K](cl, feature, p, out);
     --t_depth;
@@ -290,7 +338,7 @@ NVSDK_NGX_Result D_Evaluate(ID3D12GraphicsCommandList* cl, const NVSDK_NGX_Handl
     if (t_depth > 0) return o_Evaluate[K](cl, h, p, cb);
     if (!FromExe(_ReturnAddress())) {
         ++g_otherEvaluates;
-        return o_Evaluate[K](cl, h, p, cb);
+        return o_Evaluate[K](Unwrap(cl, nullptr), h, p, cb);
     }
 
     const unsigned id = HandleId(h);
@@ -363,8 +411,10 @@ NVSDK_NGX_Result D_Evaluate(ID3D12GraphicsCommandList* cl, const NVSDK_NGX_Handl
     if (rd::CaptureRecording()) t_marker = "DLSS EVALUATE " + full;
     t_inEvaluate = true;
     t_evalList = nullptr;
+    command_list* apiList = nullptr;
+    ID3D12GraphicsCommandList* const useList = Unwrap(cl, &apiList);
     ++t_depth;
-    const NVSDK_NGX_Result r = o_Evaluate[K](cl, h, p, cb);
+    const NVSDK_NGX_Result r = o_Evaluate[K](useList, h, p, cb);
     --t_depth;
     t_inEvaluate = false;
     if (NVSDK_NGX_SUCCEED(r)) {
@@ -381,7 +431,7 @@ NVSDK_NGX_Result D_Evaluate(ID3D12GraphicsCommandList* cl, const NVSDK_NGX_Handl
             Get(p, NVSDK_NGX_Parameter_MotionVectors, &motion);
             static bool once = false;
             if (!once) once = true, rd::Log("step: game's DLSS call returned 0x%x", static_cast<unsigned>(r));
-            rd::FrameGenOnDlss(t_evalList, depth, motion, sw ? sw : w, sh ? sh : h2, jx, jy, reset != 0);
+            rd::FrameGenOnDlss(apiList ? apiList : t_evalList, depth, motion, sw ? sw : w, sh ? sh : h2, jx, jy, reset != 0);
         }
     }
     t_evalList = nullptr;
