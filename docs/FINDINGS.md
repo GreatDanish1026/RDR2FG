@@ -98,3 +98,15 @@ frame kept by us -> clipToPrevClip / prevClipToClip, as in CallistoDLSS.
 3. Swapchain: format and colour space in HDR (Streamline wants rgb10a2 PQ or rgba16f scRGB).
 4. Where the HUD starts drawing on the back buffer (F10 capture, after the DLSS EVALUATE line).
 5. Which constant buffer carries the camera: the capture searches every root CBV for the frame's jitter.
+
+## 6. 0.1.0 crash at start: ScriptHookRDR2 races the swapchain
+
+0.1.0/0.1.1 crashed while Streamline started inside the game's CreateSwapChainForHwnd. The fault is on
+ScriptHookRDR2's init thread (ScriptHookRDR2.dll+0x4840, reading null); RDR2.exe+0x13697d is the game's
+crash handler faulting after it. ScriptHook (1.9 Tester) polls `FindWindowA("sgaWindow", "Red Dead
+Redemption 2")` with Sleep; once the window exists it scans patterns and dereferences the game's
+IDXGISwapChain global (then hooks vtable slot 8, Present). The game creates the window just before the
+swapchain; Streamline's start takes about 3 s (CallistoDLSS sl.log: plugins mapped at 1.4 s, ready at 3.3 s),
+so the global is still null. 0.1.2: while frame generation is enabled, FindWindow* (A/W/ExA/ExW, MinHook)
+for that class or title from any module but RDR2.exe returns null from add-on load until the first
+Present through Streamline (or Streamline fails, or 120 s).
