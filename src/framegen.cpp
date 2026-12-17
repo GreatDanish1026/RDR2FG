@@ -75,7 +75,10 @@ struct Settings {
     bool enabled = false;  // mode != kOff at launch (Streamline is only loaded then)
     float separation = 40;  // sl::Constants::minRelativeLinearDepthObjectSeparation
     bool hudless = true;    // also give DLSS-G the frame without the HUD
+    int reflex = 0;         // kReflexNames
 } g_set;
+const char* const kReflexNames[] = {"Reflex", "Reflex + Boost"};
+void ApplyReflex();
 
 uint32_t g_maxFrames = 1;
 bool g_dynamicSupported = false, g_capsKnown = false;
@@ -1462,11 +1465,7 @@ bool InitStreamline(ID3D12Device* device, std::string& error) {
         error = "Streamline features missing (see the log)";
         return false;
     }
-    sl::ReflexOptions reflex{};
-    reflex.mode = sl::ReflexMode::eLowLatency;  // DLSS-G requires Reflex
-    Log("frame generation: slReflexSetOptions");
-    r = g_sl.reflexSetOptions(reflex);
-    if (r != sl::Result::eOk) Log("frame generation: slReflexSetOptions failed: %d", static_cast<int>(r));
+    ApplyReflex();  // DLSS-G requires Reflex
     const uint32_t first = 0;
     if (g_sl.getNewFrameToken(g_token, &first) != sl::Result::eOk) {
         error = "slGetNewFrameToken failed";
@@ -1474,6 +1473,16 @@ bool InitStreamline(ID3D12Device* device, std::string& error) {
     }
     g_frame = 0;
     return true;
+}
+
+// Reflex low latency, with Boost if chosen (keeps the GPU clocks up when the CPU limits the frame rate).
+void ApplyReflex() {
+    if (!g_sl.reflexSetOptions) return;
+    sl::ReflexOptions reflex{};
+    reflex.mode = g_set.reflex == 1 ? sl::ReflexMode::eLowLatencyWithBoost : sl::ReflexMode::eLowLatency;
+    const sl::Result r = g_sl.reflexSetOptions(reflex);
+    if (r != sl::Result::eOk) Log("frame generation: slReflexSetOptions failed: %d", static_cast<int>(r));
+    else Log("frame generation: %s", kReflexNames[g_set.reflex]);
 }
 
 // The game's own Reflex setting (Documents\Rockstar Games\Red Dead Redemption 2\Settings\system.xml):
@@ -1676,6 +1685,8 @@ void RegisterFrameGen() {
     reshade::get_config_value(nullptr, RD_PRODUCT, "ObjectSeparation", g_set.separation);
     if (!(g_set.separation >= 1 && g_set.separation <= 100)) g_set.separation = 40;
     reshade::get_config_value(nullptr, RD_PRODUCT, "HudlessFrames", g_set.hudless);
+    reshade::get_config_value(nullptr, RD_PRODUCT, "ReflexMode", g_set.reflex);
+    if (g_set.reflex < 0 || g_set.reflex > 1) g_set.reflex = 0;
     g_set.enabled = g_set.mode != kOff;
     if (g_set.enabled) {
         Log("frame generation: DLSS %s", kModeNames[g_set.mode]);
@@ -1743,6 +1754,17 @@ void DrawFrameGenSettings() {
     HelpMarker("NVIDIA's frame generation (RTX 40 and 50 series). 2x, 3x and 4x add 1, 2 or 3 generated frames per rendered "
                "frame (3x and 4x need an RTX 50); Dynamic picks the multiplier to reach the display's refresh rate.\n\nNeeds "
                "the game's DLSS on. Switching it on takes a game restart; the multipliers and Off switch right away.");
+    int reflexMode = g_set.reflex;
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 14.0f);
+    if (ImGui::Combo("NVIDIA Reflex", &reflexMode, kReflexNames, 2)) {
+        g_set.reflex = reflexMode;
+        reshade::set_config_value(nullptr, RD_PRODUCT, "ReflexMode", g_set.reflex);
+        Log("settings: %s", kReflexNames[g_set.reflex]);
+        std::lock_guard<std::recursive_mutex> lock(g_mutex);
+        if (g_ready) ApplyReflex();
+    }
+    HelpMarker("Frame generation always runs NVIDIA Reflex to keep latency down. Boost also keeps the GPU clocks up when the "
+               "CPU limits the frame rate: slightly lower latency there, at the cost of more power.");
     if (g_gameReflexOn)
         ImGui::TextColored(kWarn, "Set the game's NVIDIA Reflex to Off (Graphics settings): frame generation runs Reflex itself.");
     float sep = g_set.separation;
