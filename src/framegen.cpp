@@ -45,6 +45,7 @@
 #include <map>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <string>
 #include <vector>
 
@@ -1096,6 +1097,82 @@ void OnPresentHdr(command_queue*, swapchain* sc, const rect*, const rect*, uint3
     if (hdr != g_hdrOut.exchange(hdr)) Log("HUD-less frames: %s", hdr ? "HDR10 output: on" : "not HDR10 output: off");
 }
 
+// ---------------------------------------------------------------- SDR probe (temporary, 0.3.3)
+
+// Which pixel shaders draw into the back buffer in SDR (the game's SDR final pass, to reproduce it for
+// Steady HUD): logged once each, with their bytecode written next to the exe as RDR2FG-ps<id>.bin.
+std::mutex g_probeMutex;
+std::unordered_map<uint64_t, uint32_t> g_probePipeHash;            // pipeline -> pixel shader id
+std::unordered_map<uint32_t, std::vector<uint8_t>> g_probeCode;    // pixel shader id -> bytecode
+std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> g_probeList;  // native list -> (pipeline, RT0)
+std::unordered_set<uint64_t> g_probeBackBuffers, g_probeLogged;
+std::atomic<bool> g_probeOn{false};  // SDR output and frame generation running
+
+void OnInitPipelineProbe(device*, pipeline_layout, uint32_t count, const pipeline_subobject* so, pipeline pipe) {
+    for (uint32_t i = 0; i < count; ++i) {
+        if (so[i].type != pipeline_subobject_type::pixel_shader || !so[i].data) continue;
+        const shader_desc& s = *static_cast<const shader_desc*>(so[i].data);
+        if (!s.code || !s.code_size) continue;
+        const uint32_t h = Fnv(s.code, s.code_size);
+        std::lock_guard<std::mutex> lock(g_probeMutex);
+        g_probePipeHash[pipe.handle] = h;
+        auto& code = g_probeCode[h];
+        if (code.empty()) code.assign(static_cast<const uint8_t*>(s.code), static_cast<const uint8_t*>(s.code) + s.code_size);
+    }
+}
+
+void OnDestroyPipelineProbe(device*, pipeline pipe) {
+    std::lock_guard<std::mutex> lock(g_probeMutex);
+    g_probePipeHash.erase(pipe.handle);
+}
+
+void OnBindPipelineProbe(command_list* cl, pipeline_stage, pipeline pipe) {
+    if (!g_probeOn.load(std::memory_order_relaxed)) return;
+    std::lock_guard<std::mutex> lock(g_probeMutex);
+    g_probeList[cl->get_native()].first = pipe.handle;
+}
+
+void OnBindRenderTargetsProbe(command_list* cl, uint32_t count, const resource_view* rtvs, resource_view) {
+    if (!g_probeOn.load(std::memory_order_relaxed)) return;
+    const uint64_t rt = count && rtvs[0].handle ? cl->get_device()->get_resource_from_view(rtvs[0]).handle : 0;
+    std::lock_guard<std::mutex> lock(g_probeMutex);
+    g_probeList[cl->get_native()].second = rt;
+}
+
+bool OnDrawProbe(command_list* cl, uint32_t, uint32_t, uint32_t, uint32_t) {
+    if (!g_probeOn.load(std::memory_order_relaxed)) return false;
+    uint32_t h = 0;
+    std::vector<uint8_t> code;
+    {
+        std::lock_guard<std::mutex> lock(g_probeMutex);
+        auto l = g_probeList.find(cl->get_native());
+        if (l == g_probeList.end() || !g_probeBackBuffers.count(l->second.second)) return false;
+        auto p = g_probePipeHash.find(l->second.first);
+        if (p == g_probePipeHash.end()) return false;
+        h = p->second;
+        if (!g_probeLogged.insert(h).second || g_probeLogged.size() > 16) return false;
+        code = g_probeCode[h];
+    }
+    Log("SDR probe: ps%08x draws into the back buffer (%zu bytes)", h, code.size());
+    wchar_t name[32];
+    swprintf(name, 32, L"RDR2FG-ps%08x.bin", h);
+    if (FILE* f = _wfopen((ExeDir() + name).c_str(), L"wb")) {
+        fwrite(code.data(), 1, code.size(), f);
+        fclose(f);
+    }
+    return false;
+}
+
+bool OnDrawIndexedProbe(command_list* cl, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) { return OnDrawProbe(cl, 0, 0, 0, 0); }
+
+void OnPresentProbe(command_queue*, swapchain* sc, const rect*, const rect*, uint32_t, const rect*) {
+    const bool on = g_ready && !g_hdrOut.load();
+    g_probeOn = on;
+    if (!on) return;
+    std::lock_guard<std::mutex> lock(g_probeMutex);
+    if (g_probeBackBuffers.size() < 8) g_probeBackBuffers.insert(sc->get_current_back_buffer().handle);
+}
+
 bool HudOn() { return g_ready && g_set.hudless && g_set.mode != kOff && g_hdrOut.load(std::memory_order_relaxed); }
 
 void HudSetQueue(IUnknown* queue) {
@@ -1742,6 +1819,13 @@ void RegisterFrameGen() {
     reshade::register_event<reshade::addon_event::draw_indexed>(&OnDrawIndexedHud);
     reshade::register_event<reshade::addon_event::dispatch>(&OnDispatchHud);
     reshade::register_event<reshade::addon_event::present>(&OnPresentHdr);
+    reshade::register_event<reshade::addon_event::init_pipeline>(&OnInitPipelineProbe);
+    reshade::register_event<reshade::addon_event::destroy_pipeline>(&OnDestroyPipelineProbe);
+    reshade::register_event<reshade::addon_event::bind_pipeline>(&OnBindPipelineProbe);
+    reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(&OnBindRenderTargetsProbe);
+    reshade::register_event<reshade::addon_event::draw>(&OnDrawProbe);
+    reshade::register_event<reshade::addon_event::draw_indexed>(&OnDrawIndexedProbe);
+    reshade::register_event<reshade::addon_event::present>(&OnPresentProbe);
 }
 
 void UnregisterFrameGen() {
@@ -1761,6 +1845,13 @@ void UnregisterFrameGen() {
     reshade::unregister_event<reshade::addon_event::draw_indexed>(&OnDrawIndexedHud);
     reshade::unregister_event<reshade::addon_event::dispatch>(&OnDispatchHud);
     reshade::unregister_event<reshade::addon_event::present>(&OnPresentHdr);
+    reshade::unregister_event<reshade::addon_event::init_pipeline>(&OnInitPipelineProbe);
+    reshade::unregister_event<reshade::addon_event::destroy_pipeline>(&OnDestroyPipelineProbe);
+    reshade::unregister_event<reshade::addon_event::bind_pipeline>(&OnBindPipelineProbe);
+    reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(&OnBindRenderTargetsProbe);
+    reshade::unregister_event<reshade::addon_event::draw>(&OnDrawProbe);
+    reshade::unregister_event<reshade::addon_event::draw_indexed>(&OnDrawIndexedProbe);
+    reshade::unregister_event<reshade::addon_event::present>(&OnPresentProbe);
     Unpatch();
 }
 
