@@ -156,3 +156,11 @@ target at the first bind/draw/dispatch after ps1af8e6ca's draw (still RENDER_TAR
 ps8405e2ef's tables are bound, and at the Present runs src/hudless.hlsl (the same encode, no LUT, no dither)
 on its own command list on the swapchain's queue into a back-buffer-format texture tagged HUDLessColor.
 With the game's LUT on it gives no HUD-less frames (logged).
+
+## 12. SDR output (0.3.3 probe, 0.4.0)
+
+In SDR the swapchain is 3840x2160 format 87 (BGRA8, sRGB colour space). ps1af8e6ca, which in HDR copies the
+scene into the r11g11b10f HUD target, draws the finished scene straight into the back buffer in SDR, and the
+HUD is drawn on top; ps8405e2ef does not run. So the copy taken after ps1af8e6ca's draw is already the SDR
+HUD-less frame: 0.4.0 tags it as it is (no encode pass). Other shaders seen drawing into the SDR back buffer
+are menu, loading-screen and HUD passes.

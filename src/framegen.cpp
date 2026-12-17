@@ -1008,8 +1008,10 @@ bool HudTextures(ID3D12Resource* target) {  // g_hudPassMutex held
     od.Format = outFormat;
     od.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     const D3D12_CPU_DESCRIPTOR_HANDLE cpu = g_hud.heap->GetCPUDescriptorHandleForHeapStart();
+    const bool direct = cd.Format == outFormat;  // SDR: the copy is the HUD-less frame
     for (int i = 0; i < 2; ++i) {
         HRESULT hr = g_hud.dev->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &cd, kSrvState, nullptr, IID_PPV_ARGS(&g_hud.copy[i]));
+        if (direct && SUCCEEDED(hr)) continue;
         if (SUCCEEDED(hr))
             hr = g_hud.dev->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &od, kSrvState, nullptr, IID_PPV_ARGS(&g_hud.out[i]));
         if (FAILED(hr)) {
@@ -1024,8 +1026,8 @@ bool HudTextures(ID3D12Resource* target) {  // g_hudPassMutex held
         uv.Format = outFormat, uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
         g_hud.dev->CreateUnorderedAccessView(g_hud.out[i], nullptr, &uv, {cpu.ptr + (2 * i + 1) * g_hud.inc});
     }
-    Log("HUD-less frames: copies of the %llux%u HUD target (format %u), output format %u", td.Width, td.Height,
-        static_cast<unsigned>(td.Format), static_cast<unsigned>(outFormat));
+    Log("HUD-less frames: copies of the %llux%u HUD target (format %u), output format %u%s", td.Width, td.Height,
+        static_cast<unsigned>(td.Format), static_cast<unsigned>(outFormat), direct ? " (used as they are)" : " (encoded)");
     g_hudStatus = "running";
     return true;
 }
@@ -1086,94 +1088,28 @@ void HudBindPipeline(command_list* cl, pipeline pipe) {
     l->copyPipe = copy, l->encodePipe = encode;
 }
 
-// The HUD-less encode is the game's HDR one (PQ into rgb10a2): in SDR the game's last pass is another
-// shader, and our frames would come out in the wrong colours, so Steady HUD only runs on HDR10 output.
-std::atomic<bool> g_hdrOut{false};
+// The output the HUD-less frames are made for. HDR10 (PQ into rgb10a2): ps1af8e6ca copies the scene into
+// a separate r11g11b10f HUD target and ps8405e2ef encodes that to the back buffer, so our copy is encoded
+// the same way (hudless.hlsl). SDR (8-bit): ps1af8e6ca draws the finished scene straight into the back
+// buffer and the HUD goes on top (0.3.3 probe), so our copy is the HUD-less frame as it is.
+enum OutKind : int { kOutOther, kOutHdr10, kOutSdr };
+std::atomic<int> g_outKind{kOutOther};
 
 void OnPresentHdr(command_queue*, swapchain* sc, const rect*, const rect*, uint32_t, const rect*) {
     const resource bb = sc->get_current_back_buffer();
-    const bool hdr = sc->get_color_space() == color_space::hdr10_st2084 && bb.handle &&
-                     sc->get_device()->get_resource_desc(bb).texture.format == format::r10g10b10a2_unorm;
-    if (hdr != g_hdrOut.exchange(hdr)) Log("HUD-less frames: %s", hdr ? "HDR10 output: on" : "not HDR10 output: off");
+    const format f = bb.handle ? sc->get_device()->get_resource_desc(bb).texture.format : format::unknown;
+    const color_space cs = sc->get_color_space();
+    int kind = kOutOther;
+    if (cs == color_space::hdr10_st2084 && f == format::r10g10b10a2_unorm) kind = kOutHdr10;
+    else if ((cs == color_space::srgb_nonlinear || cs == color_space::unknown) &&
+             (f == format::b8g8r8a8_unorm || f == format::r8g8b8a8_unorm || f == format::b8g8r8a8_unorm_srgb ||
+              f == format::r8g8b8a8_unorm_srgb))
+        kind = kOutSdr;
+    if (kind != g_outKind.exchange(kind))
+        Log("HUD-less frames: %s", kind == kOutHdr10 ? "HDR10 output" : kind == kOutSdr ? "SDR output" : "output not supported: off");
 }
 
-// ---------------------------------------------------------------- SDR probe (temporary, 0.3.3)
-
-// Which pixel shaders draw into the back buffer in SDR (the game's SDR final pass, to reproduce it for
-// Steady HUD): logged once each, with their bytecode written next to the exe as RDR2FG-ps<id>.bin.
-std::mutex g_probeMutex;
-std::unordered_map<uint64_t, uint32_t> g_probePipeHash;            // pipeline -> pixel shader id
-std::unordered_map<uint32_t, std::vector<uint8_t>> g_probeCode;    // pixel shader id -> bytecode
-std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> g_probeList;  // native list -> (pipeline, RT0)
-std::unordered_set<uint64_t> g_probeBackBuffers, g_probeLogged;
-std::atomic<bool> g_probeOn{false};  // SDR output and frame generation running
-
-void OnInitPipelineProbe(device*, pipeline_layout, uint32_t count, const pipeline_subobject* so, pipeline pipe) {
-    for (uint32_t i = 0; i < count; ++i) {
-        if (so[i].type != pipeline_subobject_type::pixel_shader || !so[i].data) continue;
-        const shader_desc& s = *static_cast<const shader_desc*>(so[i].data);
-        if (!s.code || !s.code_size) continue;
-        const uint32_t h = Fnv(s.code, s.code_size);
-        std::lock_guard<std::mutex> lock(g_probeMutex);
-        g_probePipeHash[pipe.handle] = h;
-        auto& code = g_probeCode[h];
-        if (code.empty()) code.assign(static_cast<const uint8_t*>(s.code), static_cast<const uint8_t*>(s.code) + s.code_size);
-    }
-}
-
-void OnDestroyPipelineProbe(device*, pipeline pipe) {
-    std::lock_guard<std::mutex> lock(g_probeMutex);
-    g_probePipeHash.erase(pipe.handle);
-}
-
-void OnBindPipelineProbe(command_list* cl, pipeline_stage, pipeline pipe) {
-    if (!g_probeOn.load(std::memory_order_relaxed)) return;
-    std::lock_guard<std::mutex> lock(g_probeMutex);
-    g_probeList[cl->get_native()].first = pipe.handle;
-}
-
-void OnBindRenderTargetsProbe(command_list* cl, uint32_t count, const resource_view* rtvs, resource_view) {
-    if (!g_probeOn.load(std::memory_order_relaxed)) return;
-    const uint64_t rt = count && rtvs[0].handle ? cl->get_device()->get_resource_from_view(rtvs[0]).handle : 0;
-    std::lock_guard<std::mutex> lock(g_probeMutex);
-    g_probeList[cl->get_native()].second = rt;
-}
-
-bool OnDrawProbe(command_list* cl, uint32_t, uint32_t, uint32_t, uint32_t) {
-    if (!g_probeOn.load(std::memory_order_relaxed)) return false;
-    uint32_t h = 0;
-    std::vector<uint8_t> code;
-    {
-        std::lock_guard<std::mutex> lock(g_probeMutex);
-        auto l = g_probeList.find(cl->get_native());
-        if (l == g_probeList.end() || !g_probeBackBuffers.count(l->second.second)) return false;
-        auto p = g_probePipeHash.find(l->second.first);
-        if (p == g_probePipeHash.end()) return false;
-        h = p->second;
-        if (!g_probeLogged.insert(h).second || g_probeLogged.size() > 16) return false;
-        code = g_probeCode[h];
-    }
-    Log("SDR probe: ps%08x draws into the back buffer (%zu bytes)", h, code.size());
-    wchar_t name[32];
-    swprintf(name, 32, L"RDR2FG-ps%08x.bin", h);
-    if (FILE* f = _wfopen((ExeDir() + name).c_str(), L"wb")) {
-        fwrite(code.data(), 1, code.size(), f);
-        fclose(f);
-    }
-    return false;
-}
-
-bool OnDrawIndexedProbe(command_list* cl, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) { return OnDrawProbe(cl, 0, 0, 0, 0); }
-
-void OnPresentProbe(command_queue*, swapchain* sc, const rect*, const rect*, uint32_t, const rect*) {
-    const bool on = g_ready && !g_hdrOut.load();
-    g_probeOn = on;
-    if (!on) return;
-    std::lock_guard<std::mutex> lock(g_probeMutex);
-    if (g_probeBackBuffers.size() < 8) g_probeBackBuffers.insert(sc->get_current_back_buffer().handle);
-}
-
-bool HudOn() { return g_ready && g_set.hudless && g_set.mode != kOff && g_hdrOut.load(std::memory_order_relaxed); }
+bool HudOn() { return g_ready && g_set.hudless && g_set.mode != kOff && g_outKind.load(std::memory_order_relaxed) != kOutOther; }
 
 void HudSetQueue(IUnknown* queue) {
     ID3D12CommandQueue* q = nullptr;
@@ -1283,18 +1219,24 @@ void OnBindTablesHud(command_list* cl, shader_stage stages, pipeline_layout layo
 
 // At the Present: encode this frame's copy on our command list (the swapchain's queue runs it after the
 // game's work) and tag it for the frame being presented.
+void TagHudless(ID3D12Resource* frame);
+
 void HudBeforePresent() {  // g_mutex held
     g_encWanted = true;  // read the encode constants every frame: the game switches them in transitions
     const int slot = g_hudReady.exchange(-1);
     if (slot < 0 || !HudOn() || !g_token) return;
+    std::lock_guard<std::mutex> lock(g_hudPassMutex);
+    if (!g_hud.pso || !g_hud.copy[slot]) return;
+    const bool sdr = g_outKind == kOutSdr;
+    if (sdr != (g_hud.copyDesc.Format == g_hud.outFormat)) return void(++g_tagWhy["HUD-less: copy doesn't match the output"]);
+    if (sdr) return TagHudless(g_hud.copy[slot]);
+    if (!g_hud.out[slot]) return;
     EncodeConstants e;
     {
         std::lock_guard<std::mutex> lock(g_encMutex);
         if (!g_encKnown || g_lutOn) return void(++g_tagWhy[g_lutOn ? "HUD-less: game LUT on" : "HUD-less: no encode constants yet"]);
         e = g_enc;
     }
-    std::lock_guard<std::mutex> lock(g_hudPassMutex);
-    if (!g_hud.pso || !g_hud.out[slot]) return;
     if (g_hud.fence->GetCompletedValue() < g_hud.slotFence[slot]) {
         g_hud.fence->SetEventOnCompletion(g_hud.slotFence[slot], g_hud.event);
         WaitForSingleObject(g_hud.event, 100);
@@ -1322,7 +1264,12 @@ void HudBeforePresent() {  // g_mutex held
     g_hud.queue->ExecuteCommandLists(1, lists);
     g_hud.queue->Signal(g_hud.fence, ++g_hud.fenceValue);
     g_hud.slotFence[slot] = g_hud.fenceValue;
-    sl::Resource res(sl::ResourceType::eTex2d, g_hud.out[slot], nullptr, nullptr, kSrvState);
+    TagHudless(g_hud.out[slot]);
+}
+
+// The HUD-less frame for the frame being presented (in the shader-resource state).
+void TagHudless(ID3D12Resource* frame) {
+    sl::Resource res(sl::ResourceType::eTex2d, frame, nullptr, nullptr, kSrvState);
     const sl::Extent extent{0, 0, g_hud.outW, g_hud.outH};
     const sl::ResourceTag tag(&res, sl::kBufferTypeHUDLessColor, sl::ResourceLifecycle::eValidUntilPresent, &extent);
     const sl::Result r = g_sl.setTagForFrame(*g_token, sl::ViewportHandle(0), &tag, 1, nullptr);
@@ -1819,13 +1766,6 @@ void RegisterFrameGen() {
     reshade::register_event<reshade::addon_event::draw_indexed>(&OnDrawIndexedHud);
     reshade::register_event<reshade::addon_event::dispatch>(&OnDispatchHud);
     reshade::register_event<reshade::addon_event::present>(&OnPresentHdr);
-    reshade::register_event<reshade::addon_event::init_pipeline>(&OnInitPipelineProbe);
-    reshade::register_event<reshade::addon_event::destroy_pipeline>(&OnDestroyPipelineProbe);
-    reshade::register_event<reshade::addon_event::bind_pipeline>(&OnBindPipelineProbe);
-    reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(&OnBindRenderTargetsProbe);
-    reshade::register_event<reshade::addon_event::draw>(&OnDrawProbe);
-    reshade::register_event<reshade::addon_event::draw_indexed>(&OnDrawIndexedProbe);
-    reshade::register_event<reshade::addon_event::present>(&OnPresentProbe);
 }
 
 void UnregisterFrameGen() {
@@ -1845,13 +1785,6 @@ void UnregisterFrameGen() {
     reshade::unregister_event<reshade::addon_event::draw_indexed>(&OnDrawIndexedHud);
     reshade::unregister_event<reshade::addon_event::dispatch>(&OnDispatchHud);
     reshade::unregister_event<reshade::addon_event::present>(&OnPresentHdr);
-    reshade::unregister_event<reshade::addon_event::init_pipeline>(&OnInitPipelineProbe);
-    reshade::unregister_event<reshade::addon_event::destroy_pipeline>(&OnDestroyPipelineProbe);
-    reshade::unregister_event<reshade::addon_event::bind_pipeline>(&OnBindPipelineProbe);
-    reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(&OnBindRenderTargetsProbe);
-    reshade::unregister_event<reshade::addon_event::draw>(&OnDrawProbe);
-    reshade::unregister_event<reshade::addon_event::draw_indexed>(&OnDrawIndexedProbe);
-    reshade::unregister_event<reshade::addon_event::present>(&OnPresentProbe);
     Unpatch();
 }
 
@@ -1905,7 +1838,7 @@ void DrawFrameGenSettings() {
         Log("settings: steady HUD %s", g_set.hudless ? "on" : "off");
     }
     HelpMarker("Also gives frame generation each frame without the HUD, so the HUD, minimap and prompts don't smear or "
-               "wobble in generated frames. HDR output only for now.");
+               "wobble in generated frames.");
     HelpMarker("How far apart in depth two things must be for frame generation to move them separately (NVIDIA's default 40). "
                "Lower it if people moving in front of walls ghost.");
 }
@@ -1927,7 +1860,7 @@ void DrawFrameGenStatus() {
     ImGui::TextDisabled("Game frames %llu, with inputs %llu; camera reads %llu", static_cast<unsigned long long>(g_presents.load()),
                         static_cast<unsigned long long>(g_tagged.load()), static_cast<unsigned long long>(g_cameraReads.load()));
     ImGui::TextDisabled("Steady HUD: %s, %llu HUD-less frames",
-                        !g_set.hudless ? "off" : !g_hdrOut ? "off: needs HDR output for now" : g_hudStatus.c_str(),
+                        !g_set.hudless ? "off" : g_outKind == kOutOther ? "off: output format not supported" : g_hudStatus.c_str(),
                         static_cast<unsigned long long>(g_hudTagged.load()));
     for (const auto& [why, n] : g_tagWhy) ImGui::TextDisabled("  not tagged: %s (%u)", why.c_str(), n);
 }
