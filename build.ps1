@@ -31,6 +31,8 @@ $minhook = "`"$mh\buffer.c`" `"$mh\hook.c`" `"$mh\trampoline.c`" `"$mh\hde\hde64
 # ReShade add-on headers in third_party\reshade match ReShade 6.8.0 (6.9.0 loads them).
 $cmd = @(
     "call `"$vcvars`" >nul",
+    # The HUD-less encode compute shader, embedded as src\hudless_cs.h (g_hudlessCS).
+    "fxc /nologo /T cs_5_0 /E main /O3 /Fh `"$root\src\hudless_cs.h`" /Vn g_hudlessCS `"$root\src\hudless.hlsl`" >nul",
     ("cl /nologo /std:c++17 /O2 /EHsc /MT /W3 /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX " +
      "/I `"$root\third_party\imgui`" /I `"$root\third_party\reshade\include`" /I `"$root\third_party\dlss\include`" /I `"$root\third_party\minhook\include`" /I `"$root\third_party\streamline\include`" " +
      "/Fo`"$obj\\`" `"$root\src\main.cpp`" `"$root\src\ngx.cpp`" `"$root\src\framegen.cpp`" `"$root\third_party\reshade\utils\descriptor_tracking.cpp`" $minhook user32.lib advapi32.lib ole32.lib shell32.lib d3d12.lib dxgi.lib " +

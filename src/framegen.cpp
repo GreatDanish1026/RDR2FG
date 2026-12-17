@@ -44,12 +44,14 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <unordered_map>
 #include <string>
 #include <vector>
 
 #include "common.hpp"
 #include "version.h"
 #include "../third_party/reshade/utils/descriptor_tracking.hpp"
+#include "hudless_cs.h"
 
 using namespace reshade::api;
 
@@ -72,6 +74,7 @@ struct Settings {
     int mode = kOff;
     bool enabled = false;  // mode != kOff at launch (Streamline is only loaded then)
     float separation = 40;  // sl::Constants::minRelativeLinearDepthObjectSeparation
+    bool hudless = true;    // also give DLSS-G the frame without the HUD
 } g_set;
 
 uint32_t g_maxFrames = 1;
@@ -243,6 +246,16 @@ uint32_t g_missingHistory = ~0u, g_untagged = 0, g_pauseLogs = 0;
 bool g_inputsSteady = false;
 sl::DLSSGState g_state{};
 std::atomic<bool> g_diag{false};  // crash diagnostics on (see OnException)
+// HUD-less colour (its section below): the HUD copy and final encode passes.
+constexpr uint32_t kHudCopyPs = 0x1af8e6ca, kEncodePs = 0x8405e2ef;
+std::atomic<uint64_t> g_hudCopyPipe{0}, g_encodePipe{0};
+void HudBindPipeline(reshade::api::command_list* cl, reshade::api::pipeline pipe);
+void HudBeforePresent();
+void HudResetList(reshade::api::command_list* cl);
+void HudSetQueue(IUnknown* queue);
+void ReleaseHud();
+std::map<uint64_t, int>& HudCopied();
+extern std::atomic<int> g_hudReady;
 // One log line the first time each step of the frame generation path runs (0.1.3 crashed silently at
 // the first in-world DLSS call).
 std::mutex g_stepMutex;
@@ -301,11 +314,16 @@ uint32_t Fnv(const void* data, size_t n) {
 
 void OnInitPipeline(device*, pipeline_layout, uint32_t count, const pipeline_subobject* so, pipeline pipe) {
     for (uint32_t i = 0; i < count; ++i) {
-        if (so[i].type != pipeline_subobject_type::compute_shader || !so[i].data) continue;
+        if (!so[i].data) continue;
         const shader_desc& s = *static_cast<const shader_desc*>(so[i].data);
-        if (s.code && Fnv(s.code, s.code_size) == kCameraPass) {
+        if (!s.code || !s.code_size) continue;
+        if (so[i].type == pipeline_subobject_type::compute_shader && Fnv(s.code, s.code_size) == kCameraPass) {
             g_cameraPipe = pipe.handle;
             Log("frame generation: camera pass cs%08x loaded", kCameraPass);
+        } else if (so[i].type == pipeline_subobject_type::pixel_shader) {
+            const uint32_t h = Fnv(s.code, s.code_size);
+            if (h == kHudCopyPs) g_hudCopyPipe = pipe.handle, Log("frame generation: HUD copy pass ps%08x loaded", h);
+            if (h == kEncodePs) g_encodePipe = pipe.handle, Log("frame generation: final encode pass ps%08x loaded", h);
         }
     }
 }
@@ -325,6 +343,7 @@ void SetCamWanted(command_list* cl, bool want) {
 void OnBindPipelineCam(command_list* cl, pipeline_stage stages, pipeline pipe) {
     NgxSeeList(cl);
     if (!g_ready || !pipe.handle) return;
+    if (g_set.hudless && g_set.mode != kOff) HudBindPipeline(cl, pipe);
     if (pipe.handle == g_cameraPipe.load(std::memory_order_relaxed)) SetCamWanted(cl, true);
     else if (g_camWanted.load(std::memory_order_relaxed) > 0 && (stages & pipeline_stage::compute_shader) != 0)
         SetCamWanted(cl, false);
@@ -609,6 +628,7 @@ void BeforePresent() {
             g_state = st;
         }
     }
+    HudBeforePresent();
     Marker(sl::PCLMarker::ePresentStart);
 }
 
@@ -777,6 +797,7 @@ HRESULT STDMETHODCALLTYPE HookCreateSwapChain(IDXGIFactory* f, IUnknown* dev, DX
     static_cast<IUnknown*>(proxy)->Release();
     if (SUCCEEDED(hr) && out && *out) {
         HookProxyPresent(*out);
+        HudSetQueue(dev);
         return hr;
     }
     StreamlineSwapchainFailed("CreateSwapChain", hr);
@@ -798,6 +819,7 @@ HRESULT STDMETHODCALLTYPE HookCreateForHwnd(IDXGIFactory2* f, IUnknown* dev, HWN
     static_cast<IUnknown*>(proxy)->Release();
     if (SUCCEEDED(hr) && out && *out) {
         HookProxyPresent(*out);
+        HudSetQueue(dev);
         return hr;
     }
     StreamlineSwapchainFailed("CreateSwapChainForHwnd", hr);
@@ -822,6 +844,406 @@ bool HookFactory(std::string& error) {
     if (!ok) error = "couldn't hook swapchain creation";
     return ok;
 }
+
+// ---------------------------------------------------------------- HUD-less colour
+
+// DLSS-G keeps the HUD steady when it also gets the frame without the HUD. RDR2 (docs/FINDINGS.md):
+// ps1af8e6ca copies the finished scene (r11g11b10f) into the 4K HUD target, the HUD is drawn on it, and
+// ps8405e2ef encodes it to the back buffer (optional decode, BT.709 -> 2020, nits scale, PQ). We copy the
+// HUD target at the first command after ps1af8e6ca's draw, read ps8405e2ef's constants (CB1 at b18) when
+// its tables are bound, and at the Present encode the copy the same way on our own command list
+// (hudless.hlsl) into a back-buffer-format texture tagged as kBufferTypeHUDLessColor.
+struct HudList {
+    bool copyPipe = false, encodePipe = false, copyPending = false;
+    ID3D12Resource* rt = nullptr;  // render target 0
+};
+std::mutex g_hudMutex;
+std::unordered_map<uint64_t, HudList> g_hudLists;  // by native command list
+std::atomic<int> g_hudPending{0};                  // lists with a copy waiting
+std::map<uint64_t, int> g_hudCopied;               // native list -> slot copied in it (g_mutex)
+
+struct EncodeConstants {
+    uint32_t flags[4];
+    float c0[4], c2[4], c3[4];
+};
+std::mutex g_encMutex;
+bool g_encKnown = false, g_lutOn = false;
+EncodeConstants g_enc{};
+std::atomic<bool> g_encWanted{true};  // read the constants (again every 120 presents)
+
+struct HudPass {
+    ID3D12Device* dev = nullptr;
+    ID3D12CommandQueue* queue = nullptr;  // the swapchain's (native)
+    ID3D12RootSignature* rs = nullptr;
+    ID3D12PipelineState* pso = nullptr;
+    ID3D12DescriptorHeap* heap = nullptr;
+    UINT inc = 0;
+    ID3D12CommandAllocator* alloc[2] = {};
+    ID3D12GraphicsCommandList* list = nullptr;
+    ID3D12Fence* fence = nullptr;
+    HANDLE event = nullptr;
+    uint64_t fenceValue = 0, slotFence[2] = {};
+    ID3D12Resource* copy[2] = {};
+    ID3D12Resource* out[2] = {};
+    D3D12_RESOURCE_DESC copyDesc{};
+    uint32_t outW = 0, outH = 0;
+    DXGI_FORMAT outFormat = DXGI_FORMAT_UNKNOWN;
+    bool failed = false;
+} g_hud;
+std::mutex g_hudPassMutex;  // g_hud
+int g_hudNext = 0;
+std::atomic<int> g_hudReady{-1};  // slot whose copy was submitted since the last Present
+std::atomic<uint64_t> g_hudTagged{0};
+std::string g_hudStatus = "waiting for the game's HUD pass";
+
+template <typename T>
+void SafeRelease(T*& p) {
+    if (p) p->Release(), p = nullptr;
+}
+
+void ReleaseHudTextures() {
+    for (int i = 0; i < 2; ++i) SafeRelease(g_hud.copy[i]), SafeRelease(g_hud.out[i]);
+    g_hud.copyDesc = {}, g_hud.outW = g_hud.outH = 0;
+}
+
+void ReleaseHud() {
+    std::lock_guard<std::mutex> lock(g_hudPassMutex);
+    if (g_hud.queue && g_hud.fence && g_hud.event) {
+        g_hud.queue->Signal(g_hud.fence, ++g_hud.fenceValue);
+        if (g_hud.fence->GetCompletedValue() < g_hud.fenceValue) {
+            g_hud.fence->SetEventOnCompletion(g_hud.fenceValue, g_hud.event);
+            WaitForSingleObject(g_hud.event, 1000);
+        }
+    }
+    ReleaseHudTextures();
+    SafeRelease(g_hud.list);
+    for (auto& a : g_hud.alloc) SafeRelease(a);
+    SafeRelease(g_hud.heap), SafeRelease(g_hud.pso), SafeRelease(g_hud.rs), SafeRelease(g_hud.fence);
+    SafeRelease(g_hud.queue), SafeRelease(g_hud.dev);
+    if (g_hud.event) CloseHandle(g_hud.event), g_hud.event = nullptr;
+    g_hud.failed = false;
+}
+
+bool HudFail(const char* what, HRESULT hr) {
+    g_hud.failed = true;
+    g_hudStatus = Format("off: %s failed (0x%08lx)", what, static_cast<unsigned long>(hr));
+    Log("HUD-less frames: %s", g_hudStatus.c_str());
+    return false;
+}
+
+// Root signature, pipeline, descriptor heap, command list and fence on the swapchain's device.
+bool HudPassObjects() {  // g_hudPassMutex held
+    if (g_hud.pso) return true;
+    if (g_hud.failed || !g_hud.queue) return false;
+    HRESULT hr = g_hud.queue->GetDevice(IID_PPV_ARGS(&g_hud.dev));
+    if (FAILED(hr)) return HudFail("GetDevice", hr);
+    D3D12_DESCRIPTOR_RANGE ranges[2] = {};
+    ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV, ranges[0].NumDescriptors = 1;
+    ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV, ranges[1].NumDescriptors = 1;
+    D3D12_ROOT_PARAMETER params[3] = {};
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[0].Constants.Num32BitValues = sizeof(EncodeConstants) / 4;
+    for (int i = 0; i < 2; ++i) {
+        params[1 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[1 + i].DescriptorTable.NumDescriptorRanges = 1;
+        params[1 + i].DescriptorTable.pDescriptorRanges = &ranges[i];
+    }
+    D3D12_ROOT_SIGNATURE_DESC rsd = {};
+    rsd.NumParameters = 3, rsd.pParameters = params;
+    ID3DBlob* blob = nullptr;
+    ID3DBlob* err = nullptr;
+    hr = D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err);
+    if (err) err->Release();
+    if (FAILED(hr)) return HudFail("D3D12SerializeRootSignature", hr);
+    hr = g_hud.dev->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&g_hud.rs));
+    blob->Release();
+    if (FAILED(hr)) return HudFail("CreateRootSignature", hr);
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {};
+    pd.pRootSignature = g_hud.rs;
+    pd.CS = {g_hudlessCS, sizeof(g_hudlessCS)};
+    hr = g_hud.dev->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g_hud.pso));
+    if (FAILED(hr)) return HudFail("CreateComputePipelineState", hr);
+    D3D12_DESCRIPTOR_HEAP_DESC hd = {};
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, hd.NumDescriptors = 4, hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    hr = g_hud.dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_hud.heap));
+    if (FAILED(hr)) return HudFail("CreateDescriptorHeap", hr);
+    g_hud.inc = g_hud.dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    for (auto& a : g_hud.alloc) {
+        hr = g_hud.dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a));
+        if (FAILED(hr)) return HudFail("CreateCommandAllocator", hr);
+    }
+    hr = g_hud.dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_hud.alloc[0], nullptr, IID_PPV_ARGS(&g_hud.list));
+    if (FAILED(hr)) return HudFail("CreateCommandList", hr);
+    g_hud.list->Close();
+    hr = g_hud.dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_hud.fence));
+    if (FAILED(hr)) return HudFail("CreateFence", hr);
+    g_hud.event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    Log("HUD-less frames: encode pass ready");
+    return true;
+}
+
+// Two copies of the HUD target (its format) and two outputs in the back buffer's format, all resting in
+// the shader-resource state, with their descriptors.
+bool HudTextures(ID3D12Resource* target) {  // g_hudPassMutex held
+    const D3D12_RESOURCE_DESC td = target->GetDesc();
+    const DXGI_FORMAT outFormat = static_cast<DXGI_FORMAT>(g_bbFormat);
+    if (SameDesc(td, g_hud.copyDesc) && g_hud.outW == g_bbWidth && g_hud.outH == g_bbHeight && g_hud.outFormat == outFormat)
+        return g_hud.copy[0] != nullptr;
+    ReleaseHudTextures();
+    g_hud.copyDesc = td, g_hud.outW = g_bbWidth, g_hud.outH = g_bbHeight, g_hud.outFormat = outFormat;
+    if (!g_bbWidth || td.Width != g_bbWidth || td.Height != g_bbHeight) {
+        g_hudStatus = Format("off: HUD target %llux%u isn't the back buffer's size", td.Width, td.Height);
+        Log("HUD-less frames: %s", g_hudStatus.c_str());
+        return false;
+    }
+    D3D12_HEAP_PROPERTIES heap = {};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC cd = td;
+    cd.Flags = D3D12_RESOURCE_FLAG_NONE, cd.MipLevels = 1, cd.DepthOrArraySize = 1;
+    D3D12_RESOURCE_DESC od = cd;
+    od.Format = outFormat;
+    od.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    const D3D12_CPU_DESCRIPTOR_HANDLE cpu = g_hud.heap->GetCPUDescriptorHandleForHeapStart();
+    for (int i = 0; i < 2; ++i) {
+        HRESULT hr = g_hud.dev->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &cd, kSrvState, nullptr, IID_PPV_ARGS(&g_hud.copy[i]));
+        if (SUCCEEDED(hr))
+            hr = g_hud.dev->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &od, kSrvState, nullptr, IID_PPV_ARGS(&g_hud.out[i]));
+        if (FAILED(hr)) {
+            ReleaseHudTextures();
+            return HudFail("creating the HUD-less textures", hr);
+        }
+        D3D12_SHADER_RESOURCE_VIEW_DESC sv = {};
+        sv.Format = cd.Format, sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, sv.Texture2D.MipLevels = 1;
+        g_hud.dev->CreateShaderResourceView(g_hud.copy[i], &sv, {cpu.ptr + (2 * i) * g_hud.inc});
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uv = {};
+        uv.Format = outFormat, uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        g_hud.dev->CreateUnorderedAccessView(g_hud.out[i], nullptr, &uv, {cpu.ptr + (2 * i + 1) * g_hud.inc});
+    }
+    Log("HUD-less frames: copies of the %llux%u HUD target (format %u), output format %u", td.Width, td.Height,
+        static_cast<unsigned>(td.Format), static_cast<unsigned>(outFormat));
+    g_hudStatus = "running";
+    return true;
+}
+
+HudList* HudFind(command_list* cl) {  // g_hudMutex held
+    auto it = g_hudLists.find(cl->get_native());
+    return it == g_hudLists.end() ? nullptr : &it->second;
+}
+
+// The first command after ps1af8e6ca's draw: copy the HUD target (still a render target) before it.
+void HudTouch(command_list* cl) {
+    if (g_hudPending.load(std::memory_order_relaxed) == 0) return;
+    ID3D12Resource* target = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_hudMutex);
+        HudList* l = HudFind(cl);
+        if (!l || !l->copyPending) return;
+        l->copyPending = false;
+        --g_hudPending;
+        target = l->rt;
+    }
+    if (!target) return;
+    int slot = 0;
+    ID3D12Resource* copy = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_hudPassMutex);
+        if (!HudPassObjects() || !HudTextures(target)) return;
+        slot = g_hudNext;
+        g_hudNext ^= 1;
+        copy = g_hud.copy[slot];
+    }
+    auto* list = reinterpret_cast<ID3D12GraphicsCommandList*>(cl->get_native());
+    const D3D12_RESOURCE_BARRIER before[2] = {
+        Transition(target, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE),
+        Transition(copy, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, kSrvState, D3D12_RESOURCE_STATE_COPY_DEST)};
+    const D3D12_RESOURCE_BARRIER after[2] = {
+        Transition(target, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
+        Transition(copy, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, kSrvState)};
+    list->ResourceBarrier(2, before);
+    list->CopyResource(copy, target);
+    list->ResourceBarrier(2, after);
+    {
+        std::lock_guard<std::recursive_mutex> lock(g_mutex);
+        g_hudCopied[cl->get_native()] = slot;
+    }
+    Step("HUD target copied");
+}
+
+void HudBindPipeline(command_list* cl, pipeline pipe) {
+    HudTouch(cl);
+    const bool copy = pipe.handle == g_hudCopyPipe.load(std::memory_order_relaxed);
+    const bool encode = pipe.handle == g_encodePipe.load(std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(g_hudMutex);
+    HudList* l = HudFind(cl);
+    if (!l) {
+        if (!copy && !encode) return;
+        l = &g_hudLists[cl->get_native()];
+    }
+    l->copyPipe = copy, l->encodePipe = encode;
+}
+
+bool HudOn() { return g_ready && g_set.hudless && g_set.mode != kOff; }
+
+void HudSetQueue(IUnknown* queue) {
+    ID3D12CommandQueue* q = nullptr;
+    if (!queue || FAILED(queue->QueryInterface(IID_PPV_ARGS(&q)))) return;
+    std::lock_guard<std::mutex> lock(g_hudPassMutex);
+    SafeRelease(g_hud.queue);
+    g_hud.queue = q;
+}
+
+void OnBindRenderTargetsHud(command_list* cl, uint32_t count, const resource_view* rtvs, resource_view) {
+    if (!HudOn()) return;
+    HudTouch(cl);
+    ID3D12Resource* rt = nullptr;
+    if (count && rtvs[0].handle) rt = reinterpret_cast<ID3D12Resource*>(cl->get_device()->get_resource_from_view(rtvs[0]).handle);
+    std::lock_guard<std::mutex> lock(g_hudMutex);
+    HudList* l = HudFind(cl);
+    if (!l) {
+        if (!rt) return;
+        l = &g_hudLists[cl->get_native()];
+    }
+    l->rt = rt;
+}
+
+bool OnDrawHud(command_list* cl, uint32_t, uint32_t, uint32_t, uint32_t) {
+    if (!HudOn()) return false;
+    HudTouch(cl);
+    std::lock_guard<std::mutex> lock(g_hudMutex);
+    HudList* l = HudFind(cl);
+    if (l && l->copyPipe && !l->copyPending && l->rt) {
+        l->copyPending = true;
+        ++g_hudPending;
+    }
+    return false;
+}
+
+bool OnDrawIndexedHud(command_list* cl, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) { return OnDrawHud(cl, 0, 0, 0, 0); }
+
+bool OnDispatchHud(command_list* cl, uint32_t, uint32_t, uint32_t) {
+    HudTouch(cl);
+    return false;
+}
+
+void HudResetList(command_list* cl) {
+    {
+        std::lock_guard<std::mutex> lock(g_hudMutex);
+        auto it = g_hudLists.find(cl->get_native());
+        if (it != g_hudLists.end()) {
+            if (it->second.copyPending) --g_hudPending;
+            g_hudLists.erase(it);
+        }
+    }
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    g_hudCopied.erase(cl->get_native());
+}
+
+// ps8405e2ef's constants: CB1 at b18 (5 float4).
+void OnBindTablesHud(command_list* cl, shader_stage stages, pipeline_layout layout, uint32_t first, uint32_t count,
+                     const descriptor_table* tables, uint32_t, const uint32_t*) {
+    if (!g_encWanted.load(std::memory_order_relaxed) || (stages & shader_stage::pixel) == 0 || !HudOn()) return;
+    {
+        std::lock_guard<std::mutex> lock(g_hudMutex);
+        HudList* l = HudFind(cl);
+        if (!l || !l->encodePipe) return;
+    }
+    device* dev = cl->get_device();
+    descriptor_tracking* dt = dev->get_private_data<descriptor_tracking>();
+    if (!dt) return;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!tables[i].handle) continue;
+        const pipeline_layout_param p = dt->get_pipeline_layout_param(layout, first + i);
+        if (p.type != pipeline_layout_param_type::descriptor_table || !p.descriptor_table.ranges) continue;
+        for (uint32_t r = 0; r < p.descriptor_table.count; ++r) {
+            const descriptor_range& range = p.descriptor_table.ranges[r];
+            if (range.type != descriptor_type::constant_buffer || range.dx_register_space != 0) continue;
+            if (range.dx_register_index > 18 || range.dx_register_index + range.count <= 18) continue;
+            descriptor_heap heap = {0};
+            uint32_t offset = 0;
+            dev->get_descriptor_heap_offset(tables[i], range.binding + (18 - range.dx_register_index), 0, &heap, &offset);
+            const buffer_range b = dt->get_buffer_range(heap, offset);
+            if (!b.buffer.handle || !IsLiveUpload(b.buffer.handle)) continue;
+            const resource_desc d = dev->get_resource_desc(b.buffer);
+            if (d.type != resource_type::buffer || b.offset + 80 > d.buffer.size) continue;
+            void* data = nullptr;
+            if (!dev->map_buffer_region(b.buffer, b.offset, 80, map_access::read_only, &data) || !data) continue;
+            float f[20];
+            memcpy(f, data, sizeof(f));
+            dev->unmap_buffer_region(b.buffer);
+            uint32_t u[20];
+            memcpy(u, f, sizeof(u));
+            EncodeConstants e{};
+            e.flags[0] = (u[3] != 0 && u[2] == 0) ? 1u : 0u;  // [0].w != 0 && [0].z == 0: the input is linear
+            memcpy(e.c0, f + 0, 16), memcpy(e.c2, f + 8, 16), memcpy(e.c3, f + 12, 16);
+            const bool lut = u[16] != 0;  // [4].x
+            g_encWanted = false;
+            std::lock_guard<std::mutex> lock(g_encMutex);
+            const bool changed = !g_encKnown || memcmp(&e, &g_enc, sizeof(e)) != 0 || lut != g_lutOn;
+            g_enc = e, g_lutOn = lut, g_encKnown = true;
+            if (changed)
+                Log("HUD-less frames: encode constants: scale %.3f, PQ normalization %.1f, %s input (decode %.4f %.4f %.4f %.4f), LUT %s",
+                    e.c0[0], e.c3[3], e.flags[0] ? "linear" : "encoded", e.c2[3], e.c3[0], e.c3[1], e.c3[2],
+                    lut ? "ON: HUD-less frames off" : "off");
+            return;
+        }
+    }
+}
+
+// At the Present: encode this frame's copy on our command list (the swapchain's queue runs it after the
+// game's work) and tag it for the frame being presented.
+void HudBeforePresent() {  // g_mutex held
+    if (g_presents % 120 == 0) g_encWanted = true;
+    const int slot = g_hudReady.exchange(-1);
+    if (slot < 0 || !HudOn() || !g_token) return;
+    EncodeConstants e;
+    {
+        std::lock_guard<std::mutex> lock(g_encMutex);
+        if (!g_encKnown || g_lutOn) return void(++g_tagWhy[g_lutOn ? "HUD-less: game LUT on" : "HUD-less: no encode constants yet"]);
+        e = g_enc;
+    }
+    std::lock_guard<std::mutex> lock(g_hudPassMutex);
+    if (!g_hud.pso || !g_hud.out[slot]) return;
+    if (g_hud.fence->GetCompletedValue() < g_hud.slotFence[slot]) {
+        g_hud.fence->SetEventOnCompletion(g_hud.slotFence[slot], g_hud.event);
+        WaitForSingleObject(g_hud.event, 100);
+    }
+    if (FAILED(g_hud.alloc[slot]->Reset()) || FAILED(g_hud.list->Reset(g_hud.alloc[slot], g_hud.pso))) {
+        HudFail("resetting the command list", E_FAIL);
+        return;
+    }
+    ID3D12GraphicsCommandList* l = g_hud.list;
+    const D3D12_RESOURCE_BARRIER toUav =
+        Transition(g_hud.out[slot], D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, kSrvState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    l->ResourceBarrier(1, &toUav);
+    l->SetDescriptorHeaps(1, &g_hud.heap);
+    l->SetComputeRootSignature(g_hud.rs);
+    l->SetComputeRoot32BitConstants(0, sizeof(e) / 4, &e, 0);
+    const D3D12_GPU_DESCRIPTOR_HANDLE gpu = g_hud.heap->GetGPUDescriptorHandleForHeapStart();
+    l->SetComputeRootDescriptorTable(1, {gpu.ptr + (2 * slot) * g_hud.inc});
+    l->SetComputeRootDescriptorTable(2, {gpu.ptr + (2 * slot + 1) * g_hud.inc});
+    l->Dispatch((g_hud.outW + 7) / 8, (g_hud.outH + 7) / 8, 1);
+    const D3D12_RESOURCE_BARRIER toSrv =
+        Transition(g_hud.out[slot], D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kSrvState);
+    l->ResourceBarrier(1, &toSrv);
+    l->Close();
+    ID3D12CommandList* lists[] = {l};
+    g_hud.queue->ExecuteCommandLists(1, lists);
+    g_hud.queue->Signal(g_hud.fence, ++g_hud.fenceValue);
+    g_hud.slotFence[slot] = g_hud.fenceValue;
+    sl::Resource res(sl::ResourceType::eTex2d, g_hud.out[slot], nullptr, nullptr, kSrvState);
+    const sl::Extent extent{0, 0, g_hud.outW, g_hud.outH};
+    const sl::ResourceTag tag(&res, sl::kBufferTypeHUDLessColor, sl::ResourceLifecycle::eValidUntilPresent, &extent);
+    const sl::Result r = g_sl.setTagForFrame(*g_token, sl::ViewportHandle(0), &tag, 1, nullptr);
+    if (r != sl::Result::eOk) {
+        static int logged = 0;
+        if (logged++ < 5) Log("HUD-less frames: slSetTagForFrame failed: %d", static_cast<int>(r));
+        return;
+    }
+    if (++g_hudTagged == 1) Log("HUD-less frames: first HUD-less frame tagged");
+}
+
+std::map<uint64_t, int>& HudCopied() { return g_hudCopied; }
 
 // ---------------------------------------------------------------- holding back the game window
 
@@ -1072,6 +1494,7 @@ void OnDestroyDevice(device* dev) {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     g_pending.clear();
     ReleaseCopies();
+    ReleaseHud();
     if (!g_ready) return;
     g_ready = false;
     g_status = "shut down";
@@ -1088,6 +1511,7 @@ void OnResetList(command_list* cl) {
             g_camLists.erase(it);
         }
     }
+    HudResetList(cl);
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     g_pending.erase(cl->get_native());
 }
@@ -1148,6 +1572,11 @@ void GiveInputs(const PendingInputs& p) {
 
 void OnExecute(command_queue*, command_list* cl) {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    std::map<uint64_t, int>& copied = HudCopied();
+    if (!copied.empty()) {
+        auto h = copied.find(cl->get_native());
+        if (h != copied.end()) g_hudReady = h->second, copied.erase(h);
+    }
     if (g_pending.empty()) return;
     auto it = g_pending.find(cl->get_native());
     if (it == g_pending.end()) return;
@@ -1221,6 +1650,7 @@ void RegisterFrameGen() {
     if (g_set.mode < kOff || g_set.mode >= kModeCount) g_set.mode = kOff;
     reshade::get_config_value(nullptr, RD_PRODUCT, "ObjectSeparation", g_set.separation);
     if (!(g_set.separation >= 1 && g_set.separation <= 100)) g_set.separation = 40;
+    reshade::get_config_value(nullptr, RD_PRODUCT, "HudlessFrames", g_set.hudless);
     g_set.enabled = g_set.mode != kOff;
     if (g_set.enabled) {
         Log("frame generation: DLSS %s", kModeNames[g_set.mode]);
@@ -1236,6 +1666,11 @@ void RegisterFrameGen() {
     reshade::register_event<reshade::addon_event::init_pipeline>(&OnInitPipeline);
     reshade::register_event<reshade::addon_event::bind_pipeline>(&OnBindPipelineCam);
     reshade::register_event<reshade::addon_event::bind_descriptor_tables>(&OnBindTablesCam);
+    reshade::register_event<reshade::addon_event::bind_descriptor_tables>(&OnBindTablesHud);
+    reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(&OnBindRenderTargetsHud);
+    reshade::register_event<reshade::addon_event::draw>(&OnDrawHud);
+    reshade::register_event<reshade::addon_event::draw_indexed>(&OnDrawIndexedHud);
+    reshade::register_event<reshade::addon_event::dispatch>(&OnDispatchHud);
 }
 
 void UnregisterFrameGen() {
@@ -1248,6 +1683,11 @@ void UnregisterFrameGen() {
     reshade::unregister_event<reshade::addon_event::init_pipeline>(&OnInitPipeline);
     reshade::unregister_event<reshade::addon_event::bind_pipeline>(&OnBindPipelineCam);
     reshade::unregister_event<reshade::addon_event::bind_descriptor_tables>(&OnBindTablesCam);
+    reshade::unregister_event<reshade::addon_event::bind_descriptor_tables>(&OnBindTablesHud);
+    reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(&OnBindRenderTargetsHud);
+    reshade::unregister_event<reshade::addon_event::draw>(&OnDrawHud);
+    reshade::unregister_event<reshade::addon_event::draw_indexed>(&OnDrawIndexedHud);
+    reshade::unregister_event<reshade::addon_event::dispatch>(&OnDispatchHud);
     Unpatch();
 }
 
@@ -1285,6 +1725,12 @@ void DrawFrameGenSettings() {
         reshade::set_config_value(nullptr, RD_PRODUCT, "ObjectSeparation", g_set.separation);
         Log("settings: object separation %.0f", g_set.separation);
     }
+    if (ImGui::Checkbox("Steady HUD", &g_set.hudless)) {
+        reshade::set_config_value(nullptr, RD_PRODUCT, "HudlessFrames", g_set.hudless);
+        Log("settings: steady HUD %s", g_set.hudless ? "on" : "off");
+    }
+    HelpMarker("Also gives frame generation each frame without the HUD, so the HUD, minimap and prompts don't smear or "
+               "wobble in generated frames.");
     HelpMarker("How far apart in depth two things must be for frame generation to move them separately (NVIDIA's default 40). "
                "Lower it if people moving in front of walls ghost.");
 }
@@ -1305,6 +1751,8 @@ void DrawFrameGenStatus() {
                            (st & 8) ? " constants invalid" : "", (st & 16) ? " back buffer index not queried" : "");
     ImGui::TextDisabled("Game frames %llu, with inputs %llu; camera reads %llu", static_cast<unsigned long long>(g_presents.load()),
                         static_cast<unsigned long long>(g_tagged.load()), static_cast<unsigned long long>(g_cameraReads.load()));
+    ImGui::TextDisabled("Steady HUD: %s, %llu HUD-less frames", g_set.hudless ? g_hudStatus.c_str() : "off",
+                        static_cast<unsigned long long>(g_hudTagged.load()));
     for (const auto& [why, n] : g_tagWhy) ImGui::TextDisabled("  not tagged: %s (%u)", why.c_str(), n);
 }
 

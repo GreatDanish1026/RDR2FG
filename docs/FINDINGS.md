@@ -145,3 +145,14 @@ game's evaluates (handle 1) no longer counted as DLSS. 0.1.8: only features crea
 Frame generation 2x ran in the open world (DLSS-G state on, 2 frames presented per game frame, status 0); the
 user saw no ghosting or smearing. It paused once when the camera pass stopped updating (camera buffers held one
 jitter, 261 DLSS calls without a matching camera, about 2 s before the game was closed): the expected pause.
+
+## 11. 0.2.0: HUD-less colour (steady HUD)
+
+ps8405e2ef disassembled: c = T2[91] (the HUD target); unless CB1[18][0].w != 0 and [0].z == 0 (as uints) it is
+decoded (c < 0.003131/[2].w ? c/[2].w : pow((c+[3].z)/[3].y, 1/[3].x)); optional 3D LUT T3[111] when [4].x != 0
+(shaper from CB0[17][8]); BT.709 -> 2020; times [0].x, divided by [3].w; PQ; optional blue-noise dither
+(CB0[17][2]). ps1af8e6ca copies psa8b56269's output into the HUD target before the HUD. 0.2.0 copies the HUD
+target at the first bind/draw/dispatch after ps1af8e6ca's draw (still RENDER_TARGET), reads CB1 b18 when
+ps8405e2ef's tables are bound, and at the Present runs src/hudless.hlsl (the same encode, no LUT, no dither)
+on its own command list on the swapchain's queue into a back-buffer-format texture tagged HUDLessColor.
+With the game's LUT on it gives no HUD-less frames (logged).
