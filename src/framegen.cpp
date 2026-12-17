@@ -1377,6 +1377,44 @@ void OnSlLog(sl::LogType type, const char* msg) {
         n > 3 ? Format(" (%u times)", n).c_str() : "");
 }
 
+// The GPU behind <luid>, by name, and whether it is NVIDIA's.
+std::string AdapterName(LUID luid, bool* nvidia) {
+    *nvidia = false;
+    IDXGIFactory4* f = nullptr;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&f)))) return "unknown GPU";
+    IDXGIAdapter1* a = nullptr;
+    std::string name = "unknown GPU";
+    if (SUCCEEDED(f->EnumAdapterByLuid(luid, IID_PPV_ARGS(&a)))) {
+        DXGI_ADAPTER_DESC1 d = {};
+        if (SUCCEEDED(a->GetDesc1(&d))) {
+            char buf[256] = {};
+            WideCharToMultiByte(CP_UTF8, 0, d.Description, -1, buf, sizeof(buf), nullptr, nullptr);
+            name = buf;
+            *nvidia = d.VendorId == 0x10de;
+        }
+        a->Release();
+    }
+    f->Release();
+    return name;
+}
+
+// What a Streamline support check's result means for the player.
+std::string NotSupported(sl::Result r, const std::string& gpu, bool nvidia) {
+    if (!nvidia) return "needs an NVIDIA RTX 40 or 50 series GPU (this is " + gpu + ")";
+    switch (r) {
+        case sl::Result::eErrorDriverOutOfDate: return "the NVIDIA driver is too old: update it";
+        case sl::Result::eErrorOSOutOfDate: return "Windows is too old: needs Windows 10 20H1 or later";
+        case sl::Result::eErrorOSDisabledHWS:
+            return "turn on Hardware-accelerated GPU scheduling (Windows Settings > Display > Graphics), then restart Windows";
+        case sl::Result::eErrorAdapterNotSupported:
+        case sl::Result::eErrorNoSupportedAdapterFound:
+            return "needs an RTX 40 or 50 series GPU (this is " + gpu + ")";
+        default:
+            return "DLSS Frame Generation isn't available on " + gpu + " (Streamline result " + std::to_string(static_cast<int>(r)) +
+                   "): needs an RTX 40/50, a recent driver and Hardware-accelerated GPU scheduling";
+    }
+}
+
 template <typename T>
 bool Proc(T*& fn, const char* name) {
     fn = reinterpret_cast<T*>(GetProcAddress(g_sl.mod, name));
@@ -1453,8 +1491,10 @@ bool InitStreamline(ID3D12Device* device, std::string& error) {
     Log("frame generation: slIsFeatureSupported");
     r = g_sl.isFeatureSupported(sl::kFeatureDLSS_G, adapter);
     if (r != sl::Result::eOk) {
-        error = "DLSS Frame Generation not supported here (" + std::to_string(static_cast<int>(r)) +
-                "): needs an RTX 40/50, a recent driver and hardware-accelerated GPU scheduling";
+        bool nvidia = false;
+        const std::string gpu = AdapterName(luid, &nvidia);
+        error = NotSupported(r, gpu, nvidia);
+        Log("frame generation: not supported on %s: Streamline result %d", gpu.c_str(), static_cast<int>(r));
         return false;
     }
     Feature(sl::kFeatureDLSS_G, g_sl.dlssgSetOptions, "slDLSSGSetOptions");
@@ -1511,6 +1551,13 @@ void ReadGameReflex() {
 bool g_factoryHooked = false;
 
 void OnInitDevice(device* dev) {
+    if (dev->get_api() == device_api::vulkan) {
+        static bool logged = false;
+        if (!logged) logged = true, Log("frame generation: the game is on Vulkan: set Graphics API to DirectX 12 and restart");
+        std::lock_guard<std::recursive_mutex> lock(g_mutex);
+        if (!g_ready) g_status = "the game is on Vulkan: set Graphics API to DirectX 12 (Graphics > Advanced) and restart";
+        return;
+    }
     if (dev->get_api() != device_api::d3d12) return;
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     if (g_factoryHooked || !g_set.enabled) return;
@@ -1721,7 +1768,7 @@ std::string FrameGenHeadline(bool* warn) {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     *warn = false;
     if (!g_set.enabled) return g_set.mode != kOff ? ((*warn = true), "Frame generation: restart the game to start it") : "Frame generation off";
-    if (!g_ready) return (*warn = true), "Frame generation: " + g_status;
+    if (!g_ready) return (*warn = true), "Frame generation not running: " + g_status;
     if (!g_upgraded) return (*warn = true), "Frame generation not running: the game's swapchain wasn't handed over";
     if (!g_fgOn) return "Frame generation paused (DLSS off, menu or loading)";
     char buf[96];
