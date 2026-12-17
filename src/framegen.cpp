@@ -1085,7 +1085,18 @@ void HudBindPipeline(command_list* cl, pipeline pipe) {
     l->copyPipe = copy, l->encodePipe = encode;
 }
 
-bool HudOn() { return g_ready && g_set.hudless && g_set.mode != kOff; }
+// The HUD-less encode is the game's HDR one (PQ into rgb10a2): in SDR the game's last pass is another
+// shader, and our frames would come out in the wrong colours, so Steady HUD only runs on HDR10 output.
+std::atomic<bool> g_hdrOut{false};
+
+void OnPresentHdr(command_queue*, swapchain* sc, const rect*, const rect*, uint32_t, const rect*) {
+    const resource bb = sc->get_current_back_buffer();
+    const bool hdr = sc->get_color_space() == color_space::hdr10_st2084 && bb.handle &&
+                     sc->get_device()->get_resource_desc(bb).texture.format == format::r10g10b10a2_unorm;
+    if (hdr != g_hdrOut.exchange(hdr)) Log("HUD-less frames: %s", hdr ? "HDR10 output: on" : "not HDR10 output: off");
+}
+
+bool HudOn() { return g_ready && g_set.hudless && g_set.mode != kOff && g_hdrOut.load(std::memory_order_relaxed); }
 
 void HudSetQueue(IUnknown* queue) {
     ID3D12CommandQueue* q = nullptr;
@@ -1683,6 +1694,7 @@ void RegisterFrameGen() {
     reshade::register_event<reshade::addon_event::draw>(&OnDrawHud);
     reshade::register_event<reshade::addon_event::draw_indexed>(&OnDrawIndexedHud);
     reshade::register_event<reshade::addon_event::dispatch>(&OnDispatchHud);
+    reshade::register_event<reshade::addon_event::present>(&OnPresentHdr);
 }
 
 void UnregisterFrameGen() {
@@ -1701,6 +1713,7 @@ void UnregisterFrameGen() {
     reshade::unregister_event<reshade::addon_event::draw>(&OnDrawHud);
     reshade::unregister_event<reshade::addon_event::draw_indexed>(&OnDrawIndexedHud);
     reshade::unregister_event<reshade::addon_event::dispatch>(&OnDispatchHud);
+    reshade::unregister_event<reshade::addon_event::present>(&OnPresentHdr);
     Unpatch();
 }
 
@@ -1754,7 +1767,7 @@ void DrawFrameGenSettings() {
         Log("settings: steady HUD %s", g_set.hudless ? "on" : "off");
     }
     HelpMarker("Also gives frame generation each frame without the HUD, so the HUD, minimap and prompts don't smear or "
-               "wobble in generated frames.");
+               "wobble in generated frames. HDR output only for now.");
     HelpMarker("How far apart in depth two things must be for frame generation to move them separately (NVIDIA's default 40). "
                "Lower it if people moving in front of walls ghost.");
 }
@@ -1775,7 +1788,8 @@ void DrawFrameGenStatus() {
                            (st & 8) ? " constants invalid" : "", (st & 16) ? " back buffer index not queried" : "");
     ImGui::TextDisabled("Game frames %llu, with inputs %llu; camera reads %llu", static_cast<unsigned long long>(g_presents.load()),
                         static_cast<unsigned long long>(g_tagged.load()), static_cast<unsigned long long>(g_cameraReads.load()));
-    ImGui::TextDisabled("Steady HUD: %s, %llu HUD-less frames", g_set.hudless ? g_hudStatus.c_str() : "off",
+    ImGui::TextDisabled("Steady HUD: %s, %llu HUD-less frames",
+                        !g_set.hudless ? "off" : !g_hdrOut ? "off: needs HDR output for now" : g_hudStatus.c_str(),
                         static_cast<unsigned long long>(g_hudTagged.load()));
     for (const auto& [why, n] : g_tagWhy) ImGui::TextDisabled("  not tagged: %s (%u)", why.c_str(), n);
 }

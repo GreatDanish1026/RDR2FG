@@ -8,7 +8,7 @@ Redemption 2, on top of the game's own DLSS. Story mode only: don't take it into
 - **DLSS Frame Generation**: 2x, 3x, 4x or Dynamic, through NVIDIA Streamline. It takes depth and motion
   vectors from the game's own DLSS call and the camera from the game's camera buffer.
 - **Steady HUD**: also gives frame generation each frame without the HUD, so the minimap, prompts and
-  subtitles don't smear or wobble in generated frames.
+  subtitles don't smear or wobble in generated frames. HDR output only for now (off in SDR).
 - **NVIDIA Reflex** (needed by frame generation), with an optional **Boost** mode.
 - Frame generation pauses by itself in menus, the map and loading screens, where the game stops using DLSS,
   and resumes when you return.
@@ -36,7 +36,7 @@ Start the game. Press **F1** (or your ReShade overlay key) and open the RDR2FG t
 | DLSS Frame Generation | Off, 2x, 3x, 4x, Dynamic. Turning it on from Off takes a game restart; the rest switch right away. Default 2x. |
 | NVIDIA Reflex | Reflex, or Reflex + Boost (keeps the GPU clocks up when the CPU limits the frame rate; uses more power). |
 | Object separation | How far apart in depth two things must be to be treated as separate objects (default 40). |
-| Steady HUD | On by default. |
+| Steady HUD | On by default; works with HDR output only for now. |
 
 The settings are saved in `ReShade.ini` under `[RDR2FG]`.
 
