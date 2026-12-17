@@ -139,3 +139,9 @@ The trace showed one set of inputs per Present, in order (the game doesn't submi
 right after Streamline created its DLSS-G feature: Streamline's NGX context numbers handles from 1 as the game's
 does, so its FrameGeneration feature (handle 1) replaced the game's DLSS SuperSampling entry in our table, and the
 game's evaluates (handle 1) no longer counted as DLSS. 0.1.8: only features created/released by RDR2.exe go in it.
+
+## 10. 0.1.8 works (2026-12-17)
+
+Frame generation 2x ran in the open world (DLSS-G state on, 2 frames presented per game frame, status 0); the
+user saw no ghosting or smearing. It paused once when the camera pass stopped updating (camera buffers held one
+jitter, 261 DLSS calls without a matching camera, about 2 s before the game was closed): the expected pause.
