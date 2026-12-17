@@ -95,7 +95,7 @@ if ($Install) {
             "KeyOverlay=112,0,0,0",
             "",
             "[RDR2FG]",
-            "HookExe=0"
+            "FrameGenMode=1"
         )
         Set-Content -Path "$GameBin\ReShade.ini" -Value $ini -Encoding ascii
         Write-Host "Wrote a starter ReShade.ini (overlay on F1)"

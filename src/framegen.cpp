@@ -71,7 +71,7 @@ enum Mode : int { kOff, k2x, k3x, k4x, kDynamic, kModeCount };
 const char* const kModeNames[kModeCount] = {"Off", "2x", "3x", "4x", "Dynamic"};
 
 struct Settings {
-    int mode = kOff;
+    int mode = k2x;  // ReShade.ini FrameGenMode; on by default (Streamline only starts when it is on at launch)
     bool enabled = false;  // mode != kOff at launch (Streamline is only loaded then)
     float separation = 40;  // sl::Constants::minRelativeLinearDepthObjectSeparation
     bool hudless = true;    // also give DLSS-G the frame without the HUD
@@ -235,10 +235,6 @@ bool CopyInputs(ID3D12GraphicsCommandList* list, ID3D12Resource* depth, ID3D12Re
 uint32_t TargetFrame();
 sl::FrameToken* TokenFor(uint32_t frame);
 
-// The order of inputs and presents for the first frames with inputs, in the log (diagnosis).
-int g_traceLines = 0;
-void Trace(const char* what, uint32_t frame);
-
 uint32_t g_bbWidth = 0, g_bbHeight = 0;
 format g_bbFormat = format::unknown;
 
@@ -281,14 +277,6 @@ void HudSetQueue(IUnknown* queue);
 void ReleaseHud();
 std::map<uint64_t, int>& HudCopied();
 extern std::atomic<int> g_hudReady;
-// One log line the first time each step of the frame generation path runs (0.1.3 crashed silently at
-// the first in-world DLSS call).
-std::mutex g_stepMutex;
-std::map<std::string, int> g_steps;
-void Step(const char* what) {
-    std::lock_guard<std::mutex> lock(g_stepMutex);
-    if (g_steps[what]++ == 0) Log("step: %s (thread %lu)", what, GetCurrentThreadId());
-}
 std::atomic<bool> g_holdWindow{false};  // see HoldWindow
 void ReleaseWindow(const char* why);
 bool g_gameReflexOn = false;  // system.xml says the game's own Reflex is on
@@ -385,10 +373,9 @@ void OnBindTablesCam(command_list* cl, shader_stage stages, pipeline_layout layo
         auto it = g_camLists.find(cl->get_native());
         if (it == g_camLists.end() || !it->second) return;
     }
-    Step("camera pass tables bound");
     device* dev = cl->get_device();
     descriptor_tracking* dt = dev->get_private_data<descriptor_tracking>();
-    if (!dt) return Step("camera: no descriptor tracking");
+    if (!dt) return;
     for (uint32_t i = 0; i < count; ++i) {
         if (!tables[i].handle) continue;
         const pipeline_layout_param p = dt->get_pipeline_layout_param(layout, first + i);
@@ -396,27 +383,15 @@ void OnBindTablesCam(command_list* cl, shader_stage stages, pipeline_layout layo
         for (uint32_t r = 0; r < p.descriptor_table.count; ++r) {
             const descriptor_range& range = p.descriptor_table.ranges[r];
             if (range.type != descriptor_type::constant_buffer) continue;
-            Step("camera: a CBV range");
             for (uint32_t k = 0; k < range.count && k < 16; ++k) {
                 descriptor_heap heap = {0};
                 uint32_t offset = 0;
                 dev->get_descriptor_heap_offset(tables[i], range.binding + k, 0, &heap, &offset);
                 const buffer_range b = dt->get_buffer_range(heap, offset);
-                if (!b.buffer.handle) {
-                    Step("camera: CBV without a buffer");
-                    continue;
-                }
-                if (!IsLiveUpload(b.buffer.handle)) {
-                    Step("camera: CBV buffer not a known upload buffer");
-                    continue;
-                }
+                if (!b.buffer.handle || !IsLiveUpload(b.buffer.handle)) continue;
                 const resource_desc d = dev->get_resource_desc(b.buffer);
-                if (d.type != resource_type::buffer || b.offset + kCameraBytes > d.buffer.size) {
-                    Step("camera: CBV too small");
-                    continue;
-                }
+                if (d.type != resource_type::buffer || b.offset + kCameraBytes > d.buffer.size) continue;
                 void* data = nullptr;
-                Step("camera buffer map");
                 if (!dev->map_buffer_region(b.buffer, b.offset, kCameraBytes, map_access::read_only, &data) || !data) continue;
                 Camera cam;
                 memcpy(cam.d, data, kCameraBytes);
@@ -612,8 +587,9 @@ void SetFrameGeneration(bool on) {
     o.colorWidth = g_bbWidth, o.colorHeight = g_bbHeight;
     o.colorBufferFormat = static_cast<uint32_t>(g_bbFormat);
     const sl::Result r = g_sl.dlssgSetOptions(sl::ViewportHandle(0), o);
+    static int switches = 0;
     if (r != sl::Result::eOk) Log("frame generation: slDLSSGSetOptions(%s) failed: %d", kModeNames[mode], static_cast<int>(r));
-    else Log("frame generation %s (back buffers %ux%u format %u)", mode == kOff ? "paused" : kModeNames[mode], g_bbWidth,
+    else if (switches++ < 40) Log("frame generation %s (back buffers %ux%u format %u)", mode == kOff ? "paused" : kModeNames[mode], g_bbWidth,
              g_bbHeight, static_cast<uint32_t>(g_bbFormat));
     g_appliedMode = mode;
     g_fgOn = mode != kOff;
@@ -623,7 +599,6 @@ void BeforePresent() {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     if (!g_ready) return;
     if (g_holdWindow) ReleaseWindow("first frame presented");
-    if (g_tagged > 0) Trace(g_inputs.Has(g_frame) ? "present with inputs" : "present WITHOUT inputs", g_frame);
     ++g_presents;
     static uint64_t diagOffAt = 0;
     if (g_diag && g_tagged > 0 && diagOffAt == 0) diagOffAt = g_presents + 600;
@@ -633,7 +608,7 @@ void BeforePresent() {
     }
     Marker(sl::PCLMarker::eRenderSubmitEnd);
     SetFrameGeneration(g_set.mode != kOff && g_tagged > 0 && InputsSteady(g_inputs.Has(g_frame)));
-    if (g_tagged > 0 && g_presents % 600 == 0) {
+    if (g_tagged > 0 && g_presents % 6000 == 0) {
         std::string why;
         for (const auto& [w, n] : g_tagWhy) why += Format("; %s %u", w.c_str(), n);
         Log("frame generation: %llu presents, %llu sets of inputs%s", static_cast<unsigned long long>(g_presents.load()),
@@ -1095,7 +1070,6 @@ void HudTouch(command_list* cl) {
         std::lock_guard<std::recursive_mutex> lock(g_mutex);
         g_hudCopied[cl->get_native()] = slot;
     }
-    Step("HUD target copied");
 }
 
 void HudBindPipeline(command_list* cl, pipeline pipe) {
@@ -1304,8 +1278,10 @@ void ReleaseWindow(const char* why) {
 
 // ---------------------------------------------------------------- crash diagnostics
 
-// While Streamline starts and for the first frames after, faults are logged with a stack (module +
-// offset) before the game's own handlers see them: 0.1.0 crashed inside RDR2.exe during slInit.
+// While Streamline starts and for the first 600 frames with frame generation inputs, faults are logged
+// with a stack (module + offset) before the game's own crash handler sees them: startup is where
+// conflicts with other mods show up (0.1.0 crashed inside RDR2.exe during slInit), and the game's
+// handler often leaves no report.
 
 std::atomic<int> g_diagLogs{0};
 PVOID g_veh = nullptr;
@@ -1369,11 +1345,25 @@ LONG CALLBACK OnException(EXCEPTION_POINTERS* ep) {
 
 // ---------------------------------------------------------------- Streamline
 
+// Streamline's warnings and errors: the first 3 of each message, then every 500th with a count. A frame
+// without inputs (entering a menu, before frame generation pauses) makes DLSS-G report the missing
+// depth and motion vectors on every frame.
 void OnSlLog(sl::LogType type, const char* msg) {
     if (type == sl::LogType::eInfo) return;
     std::string s = msg ? msg : "";
     while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
-    Log("streamline %s: %s", type == sl::LogType::eError ? "error" : "warning", s.c_str());
+    const size_t text = s.rfind(']');  // after "[time][streamline][error][tid][time]file:line[function]"
+    const std::string key = text == std::string::npos ? s : s.substr(text + 1);
+    static std::mutex m;
+    static std::map<std::string, uint32_t> seen;
+    uint32_t n;
+    {
+        std::lock_guard<std::mutex> lock(m);
+        n = ++seen[key];
+    }
+    if (n > 3 && n % 500 != 0) return;
+    Log("streamline %s: %s%s", type == sl::LogType::eError ? "error" : "warning", s.c_str(),
+        n > 3 ? Format(" (%u times)", n).c_str() : "");
 }
 
 template <typename T>
@@ -1563,21 +1553,12 @@ sl::FrameToken* TokenFor(uint32_t frame) {
     return g_sl.getNewFrameToken(t, &frame) == sl::Result::eOk ? t : nullptr;
 }
 
-void Trace(const char* what, uint32_t frame) {
-    if (g_traceLines >= 120) return;
-    if (++g_traceLines == 120) Log("trace: (last trace line)");
-    Log("trace: %s, frame %u (presenting frame %u, thread %lu)", what, frame, g_frame, GetCurrentThreadId());
-}
-
 void GiveInputs(const PendingInputs& p) {
-    Step("GiveInputs");
     const uint32_t frame = TargetFrame();
-    Trace("inputs submitted", frame);
     if (frame == UINT32_MAX) return void(++g_tagWhy["third set before a Present, skipped"]);
     if (frame != g_frame) ++g_tagWhy["(given to the next frame)"];
     sl::FrameToken* token = TokenFor(frame);
     if (!token) return void(++g_tagWhy["no frame token"]);
-    Step("slSetConstants");
     sl::Result r = g_sl.setConstants(p.constants, *token, sl::ViewportHandle(0));
     if (r != sl::Result::eOk) {
         static int logged = 0;
@@ -1593,9 +1574,7 @@ void GiveInputs(const PendingInputs& p) {
         sl::ResourceTag(&depthRes, sl::kBufferTypeDepth, sl::ResourceLifecycle::eValidUntilPresent, &extent),
         sl::ResourceTag(&motionRes, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eValidUntilPresent, &extent),
         sl::ResourceTag(nullptr, sl::kBufferTypeBackbuffer, sl::ResourceLifecycle::eValidUntilPresent, &bbExtent)};
-    Step("slSetTagForFrame");
     r = g_sl.setTagForFrame(*token, sl::ViewportHandle(0), tags, g_bbWidth ? 3 : 2, nullptr);
-    Step("slSetTagForFrame returned");
     if (r != sl::Result::eOk) {
         static int logged = 0;
         if (logged++ < 10) Log("frame generation: slSetTagForFrame failed: %d", static_cast<int>(r));
@@ -1617,7 +1596,6 @@ void OnExecute(command_queue*, command_list* cl) {
     if (it == g_pending.end()) return;
     const PendingInputs p = it->second;
     g_pending.erase(it);
-    Step("inputs' command list submitted");
     if (g_ready && g_token) GiveInputs(p);
 }
 
@@ -1650,7 +1628,6 @@ void FrameGenOnDlss(command_list* cl, ID3D12Resource* depth, ID3D12Resource* mot
                     bool reset) {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     if (!g_ready || g_set.mode == kOff || !g_token) return;
-    Step("FrameGenOnDlss");
     if (!cl) return void(++g_tagWhy["no command list seen"]);
     if (!depth || !motion || !rw || !rh) return void(++g_tagWhy["no depth or motion"]);
     Camera cam;
@@ -1665,10 +1642,8 @@ void FrameGenOnDlss(command_list* cl, ID3D12Resource* depth, ID3D12Resource* mot
             Log("frame generation: no camera for DLSS jitter %.4f,%.4f px (clip %.6f,%.6f); cameras held:%s", jx, jy,
                 -2 * jx / rw, 2 * jy / rh, js.empty() ? " none" : js.c_str());
         }
-        Step("no camera for a DLSS call");
         return void(++g_tagWhy["no camera for this jitter"]);
     }
-    Step("camera matched");
     PendingInputs p;
     if (!BuildConstants(cam, jx, jy, rw, rh, reset, p.constants)) return void(++g_tagWhy["camera matrices"]);
     CopySet copies;
@@ -1677,7 +1652,6 @@ void FrameGenOnDlss(command_list* cl, ID3D12Resource* depth, ID3D12Resource* mot
     p.depth = copies.depth, p.motion = copies.motion, p.rw = rw, p.rh = rh;
     if (g_pending.count(cl->get_native())) ++g_tagWhy["two DLSS calls in one list"];
     g_pending[cl->get_native()] = p;
-    Step("inputs pending");
 }
 
 void RegisterFrameGen() {

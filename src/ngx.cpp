@@ -1,17 +1,14 @@
-// Hooks on the NGX calls Red Dead Redemption 2 makes for its own DLSS. Probe stage: everything is
-// logged, nothing is changed.
+// Hooks on the NGX calls Red Dead Redemption 2 makes for its own DLSS: each DLSS call's depth, motion
+// vectors and jitter go to framegen.cpp.
 //
-// RDR2.exe links NVIDIA's NGX library statically (it even exports NVSDK_NGX_D3D12_*), and that
-// library calls into the driver's _nvngx.dll, which exports the same functions. The exe's code is
-// encrypted on disk and checked at run time, so the hooks go on _nvngx.dll's exports, installed
-// from a DLL load notification the moment it is mapped (before the game's first NGX call).
-// ReShade.ini [RDR2FG] HookExe=1 also hooks the exe's exports (at device creation, after it has
-// unpacked), in case the game turns out to bypass the driver's exports.
+// RDR2.exe links NVIDIA's NGX library statically, and that library calls into the driver's
+// _nvngx.dll, which exports the same functions. The exe's code is encrypted on disk and checked at run
+// time, so the hooks go on _nvngx.dll's exports, installed from a DLL load notification the moment it
+// is mapped (before the game's first NGX call). Streamline's DLSS-G calls the same driver NGX: only
+// calls returning into RDR2.exe are the game's.
 //
-// The game passes its command lists to NGX, and those are ReShade's proxies, so NGX's own commands
-// show up as ReShade events on this thread while EvaluateFeature runs: main.cpp asks
-// NgxEventOnThisThread() from those events, and the capture gets a "DLSS EVALUATE" line exactly
-// where the game's DLSS call is.
+// When Streamline starts NGX first (on the native device), the game's DLSS calls get the native
+// command list behind ReShade's proxy (docs/FINDINGS.md section 7).
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -43,8 +40,7 @@ namespace {
 // ---------------------------------------------------------------- state
 
 std::mutex g_mutex;  // guards everything below that isn't atomic
-device* g_device = nullptr;
-bool g_driverHooked = false, g_exeHooked = false;
+bool g_driverHooked = false;
 std::string g_driverPath, g_hookError, g_initInfo;
 
 struct Feature {
@@ -60,15 +56,9 @@ std::unordered_map<unsigned int, Feature> g_features;
 
 std::atomic<uint64_t> g_evaluates{0};
 std::string g_lastSignature, g_lastSummary;
-std::vector<std::string> g_jitterSeq;  // first jitter values, to see the sequence
-float g_jitterX = 0, g_jitterY = 0;
-uint32_t g_renderW = 0, g_renderH = 0;
-bool g_haveJitter = false;
-std::vector<rd::Jitter> g_recentJitters;
 
-thread_local int t_depth = 0;         // our detours nest when the exe's hook calls the driver's
+thread_local int t_depth = 0;  // NGX calling its own exports
 thread_local bool t_inEvaluate = false;
-thread_local std::string t_marker;    // the capture line waiting for NGX's first command
 thread_local command_list* t_evalList = nullptr;  // ReShade's handle of the list NGX records into
 
 // Whether <ret> is in RDR2.exe: Streamline's DLSS-G calls the same driver NGX, and only the game's
@@ -129,21 +119,7 @@ bool Get(const NVSDK_NGX_Parameter* p, const char* name, T* out) {
     return NVSDK_NGX_SUCCEED(p->Get(name, out));
 }
 
-std::string Res(const NVSDK_NGX_Parameter* p, const char* name) {
-    ID3D12Resource* r = nullptr;
-    if (!Get(p, name, &r) || !r) return "none";
-    device* dev;
-    {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        dev = g_device;
-    }
-    if (dev) return rd::Describe(dev, reinterpret_cast<uint64_t>(r));
-    const D3D12_RESOURCE_DESC d = r->GetDesc();
-    return rd::Format("%p %llux%u fmt%u", r, d.Width, d.Height, static_cast<unsigned>(d.Format));
-}
-
-// Same as Res() without the resource's short id, for noticing a change of inputs (the id changes
-// every frame when the game ping-pongs textures).
+// A texture's size and format, for noticing a change of inputs (mode or resolution switches).
 std::string ResShape(const NVSDK_NGX_Parameter* p, const char* name) {
     ID3D12Resource* r = nullptr;
     if (!Get(p, name, &r) || !r) return "none";
@@ -158,13 +134,13 @@ using CreateFn = NVSDK_NGX_Result (*)(ID3D12GraphicsCommandList*, NVSDK_NGX_Feat
 using EvaluateFn = NVSDK_NGX_Result (*)(ID3D12GraphicsCommandList*, const NVSDK_NGX_Handle*, const NVSDK_NGX_Parameter*, void*);
 using ReleaseFn = NVSDK_NGX_Result (*)(NVSDK_NGX_Handle*);
 
-// [0] driver, [1] exe
-GenericFn o_Init[2], o_InitExt[2], o_InitProject[2], o_Shutdown[2], o_Shutdown1[2];
-CreateFn o_Create[2];
-EvaluateFn o_Evaluate[2];
-ReleaseFn o_Release[2];
+// Template argument K: which module's exports (only 0, the driver's, now; 0.0.x also hooked the exe's).
+GenericFn o_Init[1], o_InitExt[1], o_InitProject[1], o_Shutdown[1], o_Shutdown1[1];
+CreateFn o_Create[1];
+EvaluateFn o_Evaluate[1];
+ReleaseFn o_Release[1];
 
-const char* Where(int k) { return k ? "exe" : "driver"; }
+const char* Where(int) { return "driver"; }
 
 // Which device NGX was first initialized with: 1 ReShade's proxy (the game's, as without frame
 // generation), 2 a native one (Streamline's, which starts NGX before the game when frame generation
@@ -380,39 +356,14 @@ NVSDK_NGX_Result D_Evaluate(ID3D12GraphicsCommandList* cl, const NVSDK_NGX_Handl
         if (changed) g_lastSignature = sig;
         auto it = g_features.find(id);
         if (it != g_features.end()) ++it->second.evaluates;
-        g_jitterX = jx;
-        g_jitterY = jy;
-        g_renderW = sw ? sw : w;
-        g_renderH = sh ? sh : h2;
-        g_haveJitter = true;
-        g_recentJitters.push_back({n, jx, jy, g_renderW, g_renderH});
-        if (g_recentJitters.size() > 8) g_recentJitters.erase(g_recentJitters.begin());
-        if (g_jitterSeq.size() < 32) g_jitterSeq.push_back(rd::Format("%.4f,%.4f", jx, jy));
-        if (g_jitterSeq.size() == 32) {
-            std::string s;
-            for (const std::string& j : g_jitterSeq) s += " " + j;
-            rd::Log("first 32 jitter offsets (px):%s", s.c_str());
-            g_jitterSeq.push_back("");  // logged
-        }
         g_lastSummary = rd::Format("handle %u, render %ux%u, jitter %.3f,%.3f, mv scale %.4g,%.4g, reset %d, pre-exposure %.3g",
-                                   id, g_renderW, g_renderH, jx, jy, mvx, mvy, reset, preExp);
+                                   id, sw ? sw : w, sh ? sh : h2, jx, jy, mvx, mvy, reset, preExp);
     }
-    std::string full;
-    if (changed || n <= 3 || rd::CaptureRecording()) {
-        full = rd::Format("handle %u: color %s -> output %s; depth %s; motion %s; exposure %s; transparency %s; bias %s; "
-                          "subrect %ux%u base %u, Width/Height %ux%u; jitter %.4f,%.4f px; mv scale %.5g,%.5g; reset %d; "
-                          "sharpness %.3g; pre-exposure %.4g; exposure scale %.4g; frame time %.3g ms; cmd list %p",
-                          id, Res(p, NVSDK_NGX_Parameter_Color).c_str(), Res(p, NVSDK_NGX_Parameter_Output).c_str(),
-                          Res(p, NVSDK_NGX_Parameter_Depth).c_str(), Res(p, NVSDK_NGX_Parameter_MotionVectors).c_str(),
-                          Res(p, NVSDK_NGX_Parameter_ExposureTexture).c_str(), Res(p, NVSDK_NGX_Parameter_TransparencyMask).c_str(),
-                          Res(p, NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask).c_str(), sw, sh, bx, w, h2, jx, jy, mvx,
-                          mvy, reset, sharp, preExp, expScale, dt, cl);
-    }
-    if (changed || n <= 3)
-        rd::Log("NGX EvaluateFeature #%llu (%s) from %s%s: %s", static_cast<unsigned long long>(n), Where(K),
-                CallerModule(_ReturnAddress()).c_str(), changed && n > 3 ? " (inputs changed)" : "", full.c_str());
-
-    if (rd::CaptureRecording()) t_marker = "DLSS EVALUATE " + full;
+    static int changes = 0;
+    if ((changed || n == 1) && changes++ < 20)
+        rd::Log("NGX EvaluateFeature #%llu: handle %u, %s; subrect %ux%u base %u, Width/Height %ux%u; jitter %.4f,%.4f px; "
+                "sharpness %.3g; pre-exposure %.4g; exposure scale %.4g; frame time %.3g ms",
+                static_cast<unsigned long long>(n), id, sig.c_str(), sw, sh, bx, w, h2, jx, jy, sharp, preExp, expScale, dt);
     t_inEvaluate = true;
     t_evalList = nullptr;
     command_list* apiList = nullptr;
@@ -433,18 +384,12 @@ NVSDK_NGX_Result D_Evaluate(ID3D12GraphicsCommandList* cl, const NVSDK_NGX_Handl
             ID3D12Resource* motion = nullptr;
             Get(p, NVSDK_NGX_Parameter_Depth, &depth);
             Get(p, NVSDK_NGX_Parameter_MotionVectors, &motion);
-            static bool once = false;
-            if (!once) once = true, rd::Log("step: game's DLSS call returned 0x%x", static_cast<unsigned>(r));
             rd::FrameGenOnDlss(apiList ? apiList : t_evalList, depth, motion, sw ? sw : w, sh ? sh : h2, jx, jy, reset != 0);
         }
     }
     t_evalList = nullptr;
-    if (!t_marker.empty()) {
-        // NGX recorded nothing through ReShade's command list (or the capture began meanwhile).
-        rd::CaptureFrameNote("(not in a list) " + t_marker);
-        t_marker.clear();
-    }
-    if (!NVSDK_NGX_SUCCEED(r)) rd::Log("NGX EvaluateFeature #%llu failed: 0x%x", static_cast<unsigned long long>(n), static_cast<unsigned>(r));
+    static int failures = 0;
+    if (!NVSDK_NGX_SUCCEED(r) && failures++ < 10) rd::Log("NGX EvaluateFeature #%llu failed: 0x%x", static_cast<unsigned long long>(n), static_cast<unsigned>(r));
     return r;
 }
 
@@ -453,11 +398,9 @@ NVSDK_NGX_Result D_Evaluate(ID3D12GraphicsCommandList* cl, const NVSDK_NGX_Handl
 bool Hook(HMODULE m, const char* name, void* detour, void** original, std::string* err) {
     void* target = reinterpret_cast<void*>(GetProcAddress(m, name));
     if (!target) return false;  // not every NGX build has every entry point
-    const unsigned char* b = static_cast<const unsigned char*>(target);
     MH_STATUS s = MH_CreateHook(target, detour, original);
     if (s == MH_OK) s = MH_QueueEnableHook(target);
-    rd::Log("  hook %s at %p (%02x %02x %02x %02x %02x %02x %02x %02x): %s", name, target, b[0], b[1], b[2], b[3], b[4], b[5],
-            b[6], b[7], MH_StatusToString(s));
+    if (s != MH_OK) rd::Log("  hooking %s at %p: %s", name, target, MH_StatusToString(s));
     if (s != MH_OK && err) *err += rd::Format("%s: %s; ", name, MH_StatusToString(s));
     return s == MH_OK;
 }
@@ -495,6 +438,8 @@ void HookDriver(HMODULE m, const std::string& path) {
         std::lock_guard<std::mutex> lock(g_mutex);
         g_hookError = "driver: " + err;
         rd::Log("hooking _nvngx.dll failed: %s", err.c_str());
+    } else {
+        rd::Log("hooked _nvngx.dll's NGX exports");
     }
 }
 
@@ -557,24 +502,6 @@ void InstallNgxHooks() {
     else Log("watching for _nvngx.dll");
 }
 
-void OnDeviceForNgx(device* dev) {
-    bool hookExe = false;
-    reshade::get_config_value(nullptr, RD_PRODUCT, "HookExe", hookExe);
-    {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        if (g_device) return;
-        g_device = dev;
-        if (!hookExe || g_exeHooked) return;
-        g_exeHooked = true;
-    }
-    Log("HookExe=1: hooking RDR2.exe's own NGX exports");
-    std::string err;
-    if (!HookModule<1>(GetModuleHandleW(nullptr), &err)) {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        g_hookError += "exe: " + err;
-    }
-}
-
 void RemoveNgxHooks() {
     if (g_cookie) {
         auto unreg = reinterpret_cast<LdrUnregisterFn>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "LdrUnregisterDllNotification"));
@@ -589,35 +516,10 @@ void NgxSeeList(command_list* cl) {
     if (t_inEvaluate && !t_evalList) t_evalList = cl;
 }
 
-bool NgxEventOnThisThread(command_list* cl) {
-    if (!t_inEvaluate) return false;
-    if (!t_evalList) t_evalList = cl;
-    if (!t_marker.empty()) {
-        std::string m;
-        m.swap(t_marker);
-        CaptureNote(cl, m);
-    }
-    return true;
-}
-
-std::vector<Jitter> NgxRecentJitters() {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    return g_recentJitters;
-}
-
-bool NgxLastJitter(float* x, float* y, uint32_t* w, uint32_t* h) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    *x = g_jitterX;
-    *y = g_jitterY;
-    *w = g_renderW;
-    *h = g_renderH;
-    return g_haveJitter;
-}
-
 std::string NgxHeadline() {
     std::lock_guard<std::mutex> lock(g_mutex);
     const uint64_t n = g_evaluates.load();
-    if (!g_driverHooked && !g_exeHooked) return "NGX: not hooked yet (driver NGX not loaded)";
+    if (!g_driverHooked) return "NGX: not hooked yet (driver NGX not loaded)";
     if (!g_hookError.empty()) return "NGX: hook error: " + g_hookError;
     if (!n) return "NGX: hooked, no DLSS call seen yet (DLSS on in the game's settings?)";
     return Format("NGX: game DLSS seen, %llu calls", static_cast<unsigned long long>(n));
@@ -626,7 +528,6 @@ std::string NgxHeadline() {
 void DrawNgxStatus() {
     std::lock_guard<std::mutex> lock(g_mutex);
     ImGui::Text("Driver NGX: %s", g_driverHooked ? g_driverPath.c_str() : "not loaded yet");
-    ImGui::Text("Exe hooks: %s", g_exeHooked ? "on (HookExe=1)" : "off");
     if (!g_initInfo.empty()) ImGui::Text("%s", g_initInfo.c_str());
     if (!g_hookError.empty()) ImGui::TextColored(ImVec4(1, 0.7f, 0.3f, 1), "Hook error: %s", g_hookError.c_str());
     for (const auto& kv : g_features) {
