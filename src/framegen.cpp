@@ -248,7 +248,29 @@ sl::DLSSGState g_state{};
 std::atomic<bool> g_diag{false};  // crash diagnostics on (see OnException)
 // HUD-less colour (its section below): the HUD copy and final encode passes.
 constexpr uint32_t kHudCopyPs = 0x1af8e6ca, kEncodePs = 0x8405e2ef;
-std::atomic<uint64_t> g_hudCopyPipe{0}, g_encodePipe{0};
+// The game builds several pipelines from one shader (0.2.0 saw ps1af8e6ca in three and kept only the last).
+struct PipeSet {
+    std::atomic<uint64_t> h[16] = {};
+    void Add(uint64_t p) {
+        for (auto& x : h) {
+            uint64_t zero = 0;
+            if (x.load() == p || x.compare_exchange_strong(zero, p)) return;
+        }
+    }
+    void Remove(uint64_t p) {
+        for (auto& x : h) {
+            uint64_t v = p;
+            x.compare_exchange_strong(v, 0);
+        }
+    }
+    bool Has(uint64_t p) const {
+        if (!p) return false;
+        for (const auto& x : h)
+            if (x.load(std::memory_order_relaxed) == p) return true;
+        return false;
+    }
+};
+PipeSet g_hudCopyPipes, g_encodePipes, g_cameraPipes;
 void HudBindPipeline(reshade::api::command_list* cl, reshade::api::pipeline pipe);
 void HudBeforePresent();
 void HudResetList(reshade::api::command_list* cl);
@@ -294,7 +316,6 @@ struct Camera {
 };
 std::mutex g_camMutex;
 std::vector<Camera> g_cameras;  // the last few, newest last
-std::atomic<uint64_t> g_cameraPipe{0};  // pipeline handle of kCameraPass
 std::atomic<int> g_camWanted{0};        // lists that bound kCameraPass and haven't read the buffer yet
 std::map<uint64_t, bool> g_camLists;    // native list -> kCameraPass bound (g_camMutex)
 std::atomic<uint64_t> g_cameraReads{0};
@@ -318,12 +339,12 @@ void OnInitPipeline(device*, pipeline_layout, uint32_t count, const pipeline_sub
         const shader_desc& s = *static_cast<const shader_desc*>(so[i].data);
         if (!s.code || !s.code_size) continue;
         if (so[i].type == pipeline_subobject_type::compute_shader && Fnv(s.code, s.code_size) == kCameraPass) {
-            g_cameraPipe = pipe.handle;
+            g_cameraPipes.Add(pipe.handle);
             Log("frame generation: camera pass cs%08x loaded", kCameraPass);
         } else if (so[i].type == pipeline_subobject_type::pixel_shader) {
             const uint32_t h = Fnv(s.code, s.code_size);
-            if (h == kHudCopyPs) g_hudCopyPipe = pipe.handle, Log("frame generation: HUD copy pass ps%08x loaded", h);
-            if (h == kEncodePs) g_encodePipe = pipe.handle, Log("frame generation: final encode pass ps%08x loaded", h);
+            if (h == kHudCopyPs) g_hudCopyPipes.Add(pipe.handle), Log("frame generation: HUD copy pass ps%08x loaded", h);
+            if (h == kEncodePs) g_encodePipes.Add(pipe.handle), Log("frame generation: final encode pass ps%08x loaded", h);
         }
     }
 }
@@ -340,11 +361,15 @@ void SetCamWanted(command_list* cl, bool want) {
     if (!w) w = true, ++g_camWanted;
 }
 
+void OnDestroyPipelineFg(device*, pipeline pipe) {
+    g_hudCopyPipes.Remove(pipe.handle), g_encodePipes.Remove(pipe.handle), g_cameraPipes.Remove(pipe.handle);
+}
+
 void OnBindPipelineCam(command_list* cl, pipeline_stage stages, pipeline pipe) {
     NgxSeeList(cl);
     if (!g_ready || !pipe.handle) return;
     if (g_set.hudless && g_set.mode != kOff) HudBindPipeline(cl, pipe);
-    if (pipe.handle == g_cameraPipe.load(std::memory_order_relaxed)) SetCamWanted(cl, true);
+    if (g_cameraPipes.Has(pipe.handle)) SetCamWanted(cl, true);
     else if (g_camWanted.load(std::memory_order_relaxed) > 0 && (stages & pipeline_stage::compute_shader) != 0)
         SetCamWanted(cl, false);
 }
@@ -1072,8 +1097,8 @@ void HudTouch(command_list* cl) {
 
 void HudBindPipeline(command_list* cl, pipeline pipe) {
     HudTouch(cl);
-    const bool copy = pipe.handle == g_hudCopyPipe.load(std::memory_order_relaxed);
-    const bool encode = pipe.handle == g_encodePipe.load(std::memory_order_relaxed);
+    const bool copy = g_hudCopyPipes.Has(pipe.handle);
+    const bool encode = g_encodePipes.Has(pipe.handle);
     std::lock_guard<std::mutex> lock(g_hudMutex);
     HudList* l = HudFind(cl);
     if (!l) {
@@ -1664,6 +1689,7 @@ void RegisterFrameGen() {
     reshade::register_event<reshade::addon_event::execute_command_list>(&OnExecute);
     reshade::register_event<reshade::addon_event::reset_command_list>(&OnResetList);
     reshade::register_event<reshade::addon_event::init_pipeline>(&OnInitPipeline);
+    reshade::register_event<reshade::addon_event::destroy_pipeline>(&OnDestroyPipelineFg);
     reshade::register_event<reshade::addon_event::bind_pipeline>(&OnBindPipelineCam);
     reshade::register_event<reshade::addon_event::bind_descriptor_tables>(&OnBindTablesCam);
     reshade::register_event<reshade::addon_event::bind_descriptor_tables>(&OnBindTablesHud);
@@ -1681,6 +1707,7 @@ void UnregisterFrameGen() {
     reshade::unregister_event<reshade::addon_event::execute_command_list>(&OnExecute);
     reshade::unregister_event<reshade::addon_event::reset_command_list>(&OnResetList);
     reshade::unregister_event<reshade::addon_event::init_pipeline>(&OnInitPipeline);
+    reshade::unregister_event<reshade::addon_event::destroy_pipeline>(&OnDestroyPipelineFg);
     reshade::unregister_event<reshade::addon_event::bind_pipeline>(&OnBindPipelineCam);
     reshade::unregister_event<reshade::addon_event::bind_descriptor_tables>(&OnBindTablesCam);
     reshade::unregister_event<reshade::addon_event::bind_descriptor_tables>(&OnBindTablesHud);
