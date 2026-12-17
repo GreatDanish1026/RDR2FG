@@ -63,6 +63,8 @@ thread_local command_list* t_evalList = nullptr;  // ReShade's handle of the lis
 
 // Whether <ret> is in RDR2.exe: Streamline's DLSS-G calls the same driver NGX, and only the game's
 // own DLSS calls are inputs.
+std::string CallerModule(void* ret);
+
 bool FromExe(void* ret) {
     static uintptr_t base = 0, end = 0;
     if (!base) {
@@ -75,6 +77,41 @@ bool FromExe(void* ret) {
     return a >= base && a < end;
 }
 std::atomic<uint64_t> g_otherEvaluates{0};  // NGX calls from elsewhere (Streamline's DLSS-G)
+
+// Whether <ret> is in Streamline (sl.*.dll, or anything loaded from its streamline folder).
+bool InStreamline(void* ret) {
+    HMODULE m = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            static_cast<LPCWSTR>(ret), &m) || !m)
+        return false;
+    wchar_t path[MAX_PATH] = {};
+    GetModuleFileNameW(m, path, MAX_PATH);
+    _wcslwr_s(path);
+    const wchar_t* name = wcsrchr(path, L'\\');
+    name = name ? name + 1 : path;
+    return wcsncmp(name, L"sl.", 3) == 0 || wcsstr(path, L"\\streamline\\") != nullptr;
+}
+
+// Whether an NGX call is the game's: made by RDR2.exe itself, or passed on by another mod that wraps the
+// game's DLSS calls (GITC Uplift calls the driver from its add-on): then RDR2.exe is further up the
+// stack and the caller isn't Streamline (whose calls run inside the game's Present, so RDR2.exe is up
+// its stack too).
+bool FromGame(void* ret) {
+    if (FromExe(ret)) return true;
+    if (InStreamline(ret)) return false;
+    void* frames[24] = {};
+    const USHORT n = RtlCaptureStackBackTrace(1, 24, frames, nullptr);
+    for (USHORT i = 0; i < n; ++i) {
+        if (InStreamline(frames[i])) return false;
+        if (FromExe(frames[i])) {
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true))
+                rd::Log("NGX: the game's DLSS calls reach the driver through %s (another mod wrapping them)", CallerModule(ret).c_str());
+            return true;
+        }
+    }
+    return false;
+}
 
 // ---------------------------------------------------------------- helpers
 
@@ -283,7 +320,7 @@ NVSDK_NGX_Result D_Create(ID3D12GraphicsCommandList* cl, NVSDK_NGX_Feature featu
             FlagNames(f.flags).c_str(), preset, cl, f.caller.c_str());
     // Only the game's own features: Streamline's NGX context numbers its handles from 1 too (0.1.7: its
     // DLSS-G feature, handle 1, replaced the game's DLSS entry and tagging stopped).
-    if (!FromExe(_ReturnAddress())) return r;
+    if (!FromGame(_ReturnAddress())) return r;
     std::lock_guard<std::mutex> lock(g_mutex);
     if (f.id) g_features[f.id] = f;
     return r;
@@ -294,7 +331,7 @@ NVSDK_NGX_Result D_Release(NVSDK_NGX_Handle* h) {
     const bool outer = t_depth == 0;
     if (outer) {
         const unsigned id = HandleId(h);
-        const bool game = FromExe(_ReturnAddress());
+        const bool game = FromGame(_ReturnAddress());
         uint64_t n = 0;
         if (game) {
             std::lock_guard<std::mutex> lock(g_mutex);
@@ -316,7 +353,7 @@ NVSDK_NGX_Result D_Release(NVSDK_NGX_Handle* h) {
 template <int K>
 NVSDK_NGX_Result D_Evaluate(ID3D12GraphicsCommandList* cl, const NVSDK_NGX_Handle* h, const NVSDK_NGX_Parameter* p, void* cb) {
     if (t_depth > 0) return o_Evaluate[K](cl, h, p, cb);
-    if (!FromExe(_ReturnAddress())) {
+    if (!FromGame(_ReturnAddress())) {
         ++g_otherEvaluates;
         return o_Evaluate[K](Unwrap(cl, nullptr), h, p, cb);
     }
