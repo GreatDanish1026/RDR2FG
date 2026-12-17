@@ -132,3 +132,10 @@ to the frame after the next Present when the next one has its set already (as Ca
 motion vectors are copied right after the DLSS call into 3 rotating copies (depth plane 0 is DEPTH_READ
 there, the stencil plane DEPTH_WRITE, motion vectors shader resources), and the first 120 inputs/presents are
 traced in the log, with a summary of why presents lack inputs every 600 presents.
+
+## 9. 0.1.7: inputs and presents in step, then Streamline's handle 1 replaced the game's
+
+The trace showed one set of inputs per Present, in order (the game doesn't submit ahead here). Tagging stopped
+right after Streamline created its DLSS-G feature: Streamline's NGX context numbers handles from 1 as the game's
+does, so its FrameGeneration feature (handle 1) replaced the game's DLSS SuperSampling entry in our table, and the
+game's evaluates (handle 1) no longer counted as DLSS. 0.1.8: only features created/released by RDR2.exe go in it.

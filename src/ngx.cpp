@@ -305,6 +305,9 @@ NVSDK_NGX_Result D_Create(ID3D12GraphicsCommandList* cl, NVSDK_NGX_Feature featu
             "preset hint (Quality) %u, cmd list %p, from %s",
             Where(K), FeatureName(f.feature), f.feature, static_cast<unsigned>(r), f.id, f.w, f.h, f.outW, f.outH, f.quality,
             FlagNames(f.flags).c_str(), preset, cl, f.caller.c_str());
+    // Only the game's own features: Streamline's NGX context numbers its handles from 1 too (0.1.7: its
+    // DLSS-G feature, handle 1, replaced the game's DLSS entry and tagging stopped).
+    if (!FromExe(_ReturnAddress())) return r;
     std::lock_guard<std::mutex> lock(g_mutex);
     if (f.id) g_features[f.id] = f;
     return r;
@@ -315,8 +318,9 @@ NVSDK_NGX_Result D_Release(NVSDK_NGX_Handle* h) {
     const bool outer = t_depth == 0;
     if (outer) {
         const unsigned id = HandleId(h);
+        const bool game = FromExe(_ReturnAddress());
         uint64_t n = 0;
-        {
+        if (game) {
             std::lock_guard<std::mutex> lock(g_mutex);
             auto it = g_features.find(id);
             if (it != g_features.end()) {
