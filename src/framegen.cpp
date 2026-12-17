@@ -283,19 +283,31 @@ void ReleaseWindow(const char* why);
 bool g_gameReflexOn = false;  // system.xml says the game's own Reflex is on
 
 // Frame generation pauses when 4 of the last 16 presents had no inputs and resumes after 8 in a row
-// with them (CallistoDLSS 1.0.2).
+// with them (CallistoDLSS 1.0.2). When it pauses again within 240 presents of resuming (loading and
+// quitting screens that render the world now and then: 0.4.0 switched several times a second), it
+// waits for 120 in a row before resuming, until it has run for 600 presents.
+uint32_t g_hitRun = 0, g_resumeNeed = 8;
+uint64_t g_resumedAt = 0;
+
 bool InputsSteady(bool has) {
     g_untagged = has ? 0 : g_untagged + 1;
+    g_hitRun = has ? g_hitRun + 1 : 0;
     g_missingHistory = (g_missingHistory << 1) | (has ? 0u : 1u);
     const uint32_t missing16 = static_cast<uint32_t>(__popcnt(g_missingHistory & 0xffffu));
+    const uint64_t now = g_presents.load();
     if (g_inputsSteady && missing16 >= 4) {
         g_inputsSteady = false;
+        if (now - g_resumedAt < 240) g_resumeNeed = 120;
         if (g_pauseLogs++ < 20)
-            Log("frame generation: %u of the last 16 presents without inputs: paused until 8 in a row have them", missing16);
-    } else if (!g_inputsSteady && (g_missingHistory & 0xffu) == 0) {
+            Log("frame generation: %u of the last 16 presents without inputs: paused until %u in a row have them", missing16,
+                g_resumeNeed);
+    } else if (!g_inputsSteady && g_hitRun >= g_resumeNeed) {
         g_inputsSteady = true;
         g_missingHistory = 0;
+        g_resumedAt = now;
         if (g_pauseLogs < 20) Log("frame generation: inputs steady, running");
+    } else if (g_inputsSteady && g_resumeNeed != 8 && now - g_resumedAt >= 600) {
+        g_resumeNeed = 8;
     }
     return g_inputsSteady;
 }
@@ -1388,7 +1400,9 @@ void OnSlLog(sl::LogType type, const char* msg) {
     std::string s = msg ? msg : "";
     while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
     const size_t text = s.rfind(']');  // after "[time][streamline][error][tid][time]file:line[function]"
-    const std::string key = text == std::string::npos ? s : s.substr(text + 1);
+    std::string key;
+    for (char c : text == std::string::npos ? s : s.substr(text + 1))
+        if (c < '0' || c > '9') key += c;  // frame numbers differ per message
     static std::mutex m;
     static std::map<std::string, uint32_t> seen;
     uint32_t n;
