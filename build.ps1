@@ -1,11 +1,13 @@
 # Builds bin\RDR2FG.addon64 with MSVC (Visual Studio 2022+ with C++ tools).
 # MSVC is required: ReShade is built with it, and MinGW returns API structs differently.
-# Usage: .\build.ps1 [-Install] [-GameBin <folder of RDR2.exe>]
+# Usage: .\build.ps1 [-Install] [-Package] [-GameBin <folder of RDR2.exe>]
+#   -Package  makes bin\release\RDR2FG-<version>.zip (add-on, window-hold DLL, Streamline runtime).
 #   -Install  copies the add-on next to RDR2.exe (game closed). When the folder has no ReShade yet,
 #             also installs ReShade 6.9.0 with add-on support as dxgi.dll (copied from -ReShadeDll)
 #             and a starter ReShade.ini.
 param(
     [switch]$Install,
+    [switch]$Package,
     [string]$GameBin = "E:\SteamLibrary\steamapps\common\Red Dead Redemption 2",
     [string]$ReShadeDll = "E:\SteamLibrary\steamapps\common\Devil May Cry 5\dxgi.dll"
 )
@@ -99,5 +101,36 @@ if ($Install) {
         )
         Set-Content -Path "$GameBin\ReShade.ini" -Value $ini -Encoding ascii
         Write-Host "Wrote a starter ReShade.ini (overlay on F1)"
+    }
+}
+
+if ($Package) {
+    $version = [regex]::Match((Get-Content "$root\src\version.h" -Raw), 'RD_VERSION "([^"]+)"').Groups[1].Value
+    $name = "RDR2FG-$version"
+    $stage = "$root\bin\release\$name"
+    if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+    New-Item -ItemType Directory -Force "$stage\streamline" | Out-Null
+    Copy-Item $addon, $hold, "$root\README.md", "$root\LICENSE", "$root\THIRD_PARTY_NOTICES.txt" $stage
+    $sl = "$root\third_party\streamline\bin\x64"
+    foreach ($f in "sl.interposer.dll", "sl.common.dll", "sl.dlss_g.dll", "sl.reflex.dll", "sl.pcl.dll", "nvngx_dlssg.dll") {
+        Copy-Item "$sl\$f" "$stage\streamline"
+    }
+    Copy-Item "$root\third_party\streamline\license.txt" "$stage\streamline\streamline.license.txt"
+    Copy-Item "$root\third_party\streamline\licenses\reflex.license.txt" "$stage\streamline"
+    $zip = "$root\bin\release\$name.zip"
+    if (Test-Path $zip) { Remove-Item -Force $zip }
+    # Forward-slash entry names (Compress-Archive in PowerShell 5.1 writes backslashes).
+    Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+    $archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        Get-ChildItem $stage -Recurse -File | ForEach-Object {
+            $entry = $_.FullName.Substring($stage.Length + 1).Replace('\', '/')
+            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $_.FullName, $entry,
+                [IO.Compression.CompressionLevel]::Optimal)
+        }
+    } finally { $archive.Dispose() }
+    Write-Host "Packaged $zip"
+    Get-ChildItem $stage -Recurse -File | ForEach-Object {
+        "{0,-40} {1,-14} {2,12:N0}" -f $_.FullName.Substring($stage.Length + 1), $_.VersionInfo.FileVersion, $_.Length
     }
 }

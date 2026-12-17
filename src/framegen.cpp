@@ -1526,6 +1526,18 @@ bool InitStreamline(ID3D12Device* device, std::string& error) {
         error = "sl.interposer.dll isn't signed by NVIDIA";
         return false;
     }
+    // Streamline starts NGX before the game does, with streamline\ as its feature path, so the game's
+    // DLSS has to be there too (the same version the game runs): copied when missing or different.
+    {
+        const std::wstring game = ExeDir() + L"nvngx_dlss.dll", ours = dir + L"nvngx_dlss.dll";
+        WIN32_FILE_ATTRIBUTE_DATA a = {}, b = {};
+        if (GetFileAttributesExW(game.c_str(), GetFileExInfoStandard, &a) &&
+            (!GetFileAttributesExW(ours.c_str(), GetFileExInfoStandard, &b) || a.nFileSizeLow != b.nFileSizeLow ||
+             a.nFileSizeHigh != b.nFileSizeHigh || CompareFileTime(&a.ftLastWriteTime, &b.ftLastWriteTime) != 0)) {
+            if (CopyFileW(game.c_str(), ours.c_str(), FALSE)) Log("frame generation: copied the game's nvngx_dlss.dll into streamline\\");
+            else Log("frame generation: couldn't copy the game's nvngx_dlss.dll into streamline\\ (error %lu)", GetLastError());
+        }
+    }
     g_sl.mod = LoadLibraryW(interposer.c_str());
     if (!g_sl.mod || !Proc(g_sl.init, "slInit") || !Proc(g_sl.shutdown, "slShutdown") ||
         !Proc(g_sl.isFeatureSupported, "slIsFeatureSupported") || !Proc(g_sl.setTagForFrame, "slSetTagForFrame") ||

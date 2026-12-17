@@ -12,6 +12,7 @@ Redemption 2, on top of the game's own DLSS. Story mode only: don't take it into
 - **NVIDIA Reflex** (needed by frame generation), with an optional **Boost** mode.
 - Frame generation pauses by itself in menus, the map and loading screens, where the game stops using DLSS,
   and resumes when you return.
+- Works alongside other ReShade add-ons that wrap the game's DLSS, such as GITC Uplift.
 
 ## Requirements
 
@@ -28,6 +29,11 @@ Copy these into the game folder (next to `RDR2.exe`):
 - `RDR2FG.addon64`
 - `RDR2FG-WindowHold.dll` (stops ScriptHookRDR2 and similar mods from crashing while frame generation starts)
 - the `streamline` folder (NVIDIA's Streamline runtime and DLSS-G)
+
+On its first start the add-on copies the game's `nvngx_dlss.dll` into `streamline` (Streamline needs the
+game's DLSS there), and again whenever the game's copy changes.
+
+To uninstall, delete those three and `RDR2FG.log`.
 
 Start the game. Press **F1** (or your ReShade overlay key) and open the RDR2FG tab:
 
@@ -51,13 +57,16 @@ The settings are saved in `ReShade.ini` under `[RDR2FG]`.
 
 ```
 .\build.ps1 -Install
+.\build.ps1 -Package
 ```
 
-Needs Visual Studio 2022+ with the C++ x64 tools. `-Install` copies the add-on, the window-hold DLL and the
+Needs Visual Studio 2022+ with the C++ x64 tools, the Windows SDK's `fxc`, and NVIDIA's Streamline 2.14.16
+release (its `bin\x64` copied to `third_party\streamline\bin\x64`). `-Package` makes the release zip. `-Install` copies the add-on, the window-hold DLL and the
 Streamline runtime into the game folder (the path is in `build.ps1`). How the game was worked out:
 [docs/FINDINGS.md](docs/FINDINGS.md).
 
 ## Credits
 
 GreatDanish. Uses NVIDIA Streamline (see `streamline\streamline.license.txt` and `reflex.license.txt`),
-ReShade's add-on API, Dear ImGui and MinHook.
+ReShade's add-on API, Dear ImGui and MinHook (see `THIRD_PARTY_NOTICES.txt`). MIT licensed (`LICENSE`).
+Not affiliated with Rockstar Games or NVIDIA.
