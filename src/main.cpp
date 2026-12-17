@@ -16,6 +16,7 @@
 
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <string>
 #include <unordered_set>
@@ -134,9 +135,19 @@ std::string Format(const char* fmt, ...) {
 
 const std::wstring& ExeDir() { return g_exeDir; }
 
-bool IsLiveUpload(uint64_t buffer) {
+// Copies <size> bytes at <offset> of an upload buffer, holding the lock destroy_resource takes, so the
+// buffer can't be freed between the check and the read.
+bool ReadUpload(device* dev, uint64_t buffer, uint64_t offset, size_t size, void* out) {
     std::lock_guard<std::mutex> lock(g_liveMutex);
-    return g_liveUpload.count(buffer) != 0;
+    if (!g_liveUpload.count(buffer)) return false;
+    const resource r{buffer};
+    const resource_desc d = dev->get_resource_desc(r);
+    if (d.type != resource_type::buffer || offset + size > d.buffer.size) return false;
+    void* data = nullptr;
+    if (!dev->map_buffer_region(r, offset, size, map_access::read_only, &data) || !data) return false;
+    memcpy(out, data, size);
+    dev->unmap_buffer_region(r);
+    return true;
 }
 
 }  // namespace rd

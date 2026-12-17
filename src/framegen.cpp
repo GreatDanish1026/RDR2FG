@@ -1,5 +1,5 @@
 // DLSS Frame Generation for Red Dead Redemption 2 through NVIDIA Streamline 2.14.16 (manual hooking),
-// ported from CallistoDLSS's framegen.cpp (DLSS-G only: no FSR, no HDR wrapper, no HUD mask).
+// ported from CallistoDLSS's framegen.cpp (DLSS-G only), plus HUD-less frames for a steady HUD.
 //
 // Swapchain: when a D3D12 device is created, the system DXGI factory's CreateSwapChain /
 // CreateSwapChainForHwnd are hooked. When the game creates its swapchain, Streamline is loaded from
@@ -9,9 +9,9 @@
 // in HDR, which DLSS-G takes as is.
 //
 // Inputs, per frame, from the game's own DLSS call (ngx.cpp calls FrameGenOnDlss right after it):
-// - depth and motion vectors: the game's textures, as given to DLSS. After the DLSS call the game
-//   leaves both in the shader-resource state until the next frame (docs/FINDINGS.md), so they're
-//   tagged as they are (valid until the Present), no copies.
+// - depth and motion vectors: copied right after the game's DLSS call (CopyInputs: the game may
+//   submit the next frame, which rewrites them, before presenting this one), and the copies tagged
+//   valid until the Present.
 // - camera: RAGE's per-pass camera buffer, read when cse029bbaa (an early compute pass) binds it,
 //   kept by its jitter, and matched to the DLSS call by that call's jitter (the game records frames
 //   ahead, so the buffer read last is usually for a later frame).
@@ -42,6 +42,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <mutex>
 #include <unordered_map>
@@ -143,10 +144,31 @@ CopySet g_copies[3];
 int g_copyNext = 0;
 D3D12_RESOURCE_DESC g_copyDepthDesc{}, g_copyMotionDesc{};
 
+// Textures replaced while the game may still use them (a submitted list can still copy into them, and
+// Streamline can hold them as a frame's inputs): released 8 presents later, or when the device goes.
+std::mutex g_retireMutex;
+std::vector<std::pair<IUnknown*, uint64_t>> g_retired;
+uint64_t RetireClock();  // g_presents
+
+void Retire(IUnknown* r) {
+    if (!r) return;
+    std::lock_guard<std::mutex> lock(g_retireMutex);
+    g_retired.push_back({r, RetireClock() + 8});
+}
+
+void ReleaseRetired(bool all) {
+    std::lock_guard<std::mutex> lock(g_retireMutex);
+    const uint64_t now = RetireClock();
+    for (size_t i = 0; i < g_retired.size();) {
+        if (all || now >= g_retired[i].second) g_retired[i].first->Release(), g_retired.erase(g_retired.begin() + i);
+        else ++i;
+    }
+}
+
 void ReleaseCopies() {
     for (CopySet& c : g_copies) {
-        if (c.depth) c.depth->Release(), c.depth = nullptr;
-        if (c.motion) c.motion->Release(), c.motion = nullptr;
+        Retire(c.depth), Retire(c.motion);
+        c.depth = c.motion = nullptr;
     }
     g_copyDepthDesc = {}, g_copyMotionDesc = {};
 }
@@ -189,6 +211,7 @@ bool CopyInputs(ID3D12GraphicsCommandList* list, ID3D12Resource* depth, ID3D12Re
     const D3D12_RESOURCE_DESC dd = depth->GetDesc(), md = motion->GetDesc();
     if (!SameDesc(dd, g_copyDepthDesc) || !SameDesc(md, g_copyMotionDesc)) {
         ReleaseCopies();
+        g_pending.clear();  // inputs not yet handed over point at the old copies
         g_copyDepthDesc = dd, g_copyMotionDesc = md;
         D3D12_RESOURCE_DESC cd = dd;
         cd.MipLevels = 1, cd.DepthOrArraySize = 1;
@@ -241,6 +264,7 @@ format g_bbFormat = format::unknown;
 
 bool g_fgOn = false;
 std::atomic<uint64_t> g_presents{0}, g_tagged{0};
+uint64_t RetireClock() { return g_presents.load(); }
 std::map<std::string, uint32_t> g_tagWhy;
 uint32_t g_missingHistory = ~0u, g_untagged = 0, g_pauseLogs = 0;
 bool g_inputsSteady = false;
@@ -276,8 +300,12 @@ void HudBeforePresent();
 void HudResetList(reshade::api::command_list* cl);
 void HudSetQueue(IUnknown* queue);
 void ReleaseHud();
-std::map<uint64_t, int>& HudCopied();
-extern std::atomic<int> g_hudReady;
+struct HudCopy {
+    int slot;
+    uint32_t gen;
+};
+std::map<uint64_t, HudCopy>& HudCopied();
+void HudSubmitted(command_queue* q, const HudCopy& c);
 std::atomic<bool> g_holdWindow{false};  // see HoldWindow
 void ReleaseWindow(const char* why);
 bool g_gameReflexOn = false;  // system.xml says the game's own Reflex is on
@@ -401,14 +429,8 @@ void OnBindTablesCam(command_list* cl, shader_stage stages, pipeline_layout layo
                 uint32_t offset = 0;
                 dev->get_descriptor_heap_offset(tables[i], range.binding + k, 0, &heap, &offset);
                 const buffer_range b = dt->get_buffer_range(heap, offset);
-                if (!b.buffer.handle || !IsLiveUpload(b.buffer.handle)) continue;
-                const resource_desc d = dev->get_resource_desc(b.buffer);
-                if (d.type != resource_type::buffer || b.offset + kCameraBytes > d.buffer.size) continue;
-                void* data = nullptr;
-                if (!dev->map_buffer_region(b.buffer, b.offset, kCameraBytes, map_access::read_only, &data) || !data) continue;
                 Camera cam;
-                memcpy(cam.d, data, kCameraBytes);
-                dev->unmap_buffer_region(b.buffer);
+                if (!b.buffer.handle || !ReadUpload(dev, b.buffer.handle, b.offset, kCameraBytes, cam.d)) continue;
                 if (!CameraLayout(cam.d)) {
                     static int logged = 0;
                     if (logged++ < 4)
@@ -613,6 +635,7 @@ void BeforePresent() {
     if (!g_ready) return;
     if (g_holdWindow) ReleaseWindow("first frame presented");
     ++g_presents;
+    ReleaseRetired(false);
     static uint64_t diagOffAt = 0;
     if (g_diag && g_tagged > 0 && diagOffAt == 0) diagOffAt = g_presents + 600;
     if (g_diag && diagOffAt && g_presents >= diagOffAt) {
@@ -870,13 +893,12 @@ bool HookFactory(std::string& error) {
 // its tables are bound, and at the Present encode the copy the same way on our own command list
 // (hudless.hlsl) into a back-buffer-format texture tagged as kBufferTypeHUDLessColor.
 struct HudList {
-    bool copyPipe = false, encodePipe = false, copyPending = false;
+    bool copyPipe = false, encodePipe = false;
     ID3D12Resource* rt = nullptr;  // render target 0
 };
 std::mutex g_hudMutex;
 std::unordered_map<uint64_t, HudList> g_hudLists;  // by native command list
-std::atomic<int> g_hudPending{0};                  // lists with a copy waiting
-std::map<uint64_t, int> g_hudCopied;               // native list -> slot copied in it (g_mutex)
+std::map<uint64_t, HudCopy> g_hudCopied;           // native list -> copy recorded in it (g_mutex)
 
 struct EncodeConstants {
     uint32_t flags[4];
@@ -885,7 +907,7 @@ struct EncodeConstants {
 std::mutex g_encMutex;
 bool g_encKnown = false, g_lutOn = false;
 EncodeConstants g_enc{};
-std::atomic<bool> g_encWanted{true};  // read the constants (again every 120 presents)
+std::atomic<bool> g_encWanted{true};  // read the constants (asked again at every Present)
 
 struct HudPass {
     ID3D12Device* dev = nullptr;
@@ -905,10 +927,13 @@ struct HudPass {
     uint32_t outW = 0, outH = 0;
     DXGI_FORMAT outFormat = DXGI_FORMAT_UNKNOWN;
     bool failed = false;
+    uint32_t gen = 0;  // texture generation
 } g_hud;
 std::mutex g_hudPassMutex;  // g_hud
 int g_hudNext = 0;
-std::atomic<int> g_hudReady{-1};  // slot whose copy was submitted since the last Present
+// Copies submitted, by the frame they belong to (g_mutex): the game submits frame N+1 before presenting N,
+// so a copy goes to the frame whose inputs were handed over last (the HUD pass follows the DLSS call).
+std::map<uint32_t, HudCopy> g_hudReady;
 std::atomic<uint64_t> g_hudTagged{0};
 std::string g_hudStatus = "waiting for the game's HUD pass";
 
@@ -918,7 +943,8 @@ void SafeRelease(T*& p) {
 }
 
 void ReleaseHudTextures() {
-    for (int i = 0; i < 2; ++i) SafeRelease(g_hud.copy[i]), SafeRelease(g_hud.out[i]);
+    for (int i = 0; i < 2; ++i) Retire(g_hud.copy[i]), Retire(g_hud.out[i]), g_hud.copy[i] = g_hud.out[i] = nullptr;
+    ++g_hud.gen;  // copies queued for a Present refer to the old textures
     g_hud.copyDesc = {}, g_hud.outW = g_hud.outH = 0;
 }
 
@@ -1049,27 +1075,18 @@ HudList* HudFind(command_list* cl) {  // g_hudMutex held
     return it == g_hudLists.end() ? nullptr : &it->second;
 }
 
-// The first command after ps1af8e6ca's draw: copy the HUD target (still a render target) before it.
-void HudTouch(command_list* cl) {
-    if (g_hudPending.load(std::memory_order_relaxed) == 0) return;
-    ID3D12Resource* target = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(g_hudMutex);
-        HudList* l = HudFind(cl);
-        if (!l || !l->copyPending) return;
-        l->copyPending = false;
-        --g_hudPending;
-        target = l->rt;
-    }
-    if (!target) return;
+// Right after ps1af8e6ca's draw (which this add-on records itself, see OnDrawHud): copy the HUD target,
+// a render target there for sure.
+void HudCopyTarget(command_list* cl, ID3D12Resource* target) {
     int slot = 0;
+    uint32_t gen = 0;
     ID3D12Resource* copy = nullptr;
     {
         std::lock_guard<std::mutex> lock(g_hudPassMutex);
         if (!HudPassObjects() || !HudTextures(target)) return;
         slot = g_hudNext;
         g_hudNext ^= 1;
-        copy = g_hud.copy[slot];
+        copy = g_hud.copy[slot], gen = g_hud.gen;
     }
     auto* list = reinterpret_cast<ID3D12GraphicsCommandList*>(cl->get_native());
     const D3D12_RESOURCE_BARRIER before[2] = {
@@ -1081,14 +1098,11 @@ void HudTouch(command_list* cl) {
     list->ResourceBarrier(2, before);
     list->CopyResource(copy, target);
     list->ResourceBarrier(2, after);
-    {
-        std::lock_guard<std::recursive_mutex> lock(g_mutex);
-        g_hudCopied[cl->get_native()] = slot;
-    }
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    g_hudCopied[cl->get_native()] = {slot, gen};
 }
 
 void HudBindPipeline(command_list* cl, pipeline pipe) {
-    HudTouch(cl);
     const bool copy = g_hudCopyPipes.Has(pipe.handle);
     const bool encode = g_encodePipes.Has(pipe.handle);
     std::lock_guard<std::mutex> lock(g_hudMutex);
@@ -1107,7 +1121,29 @@ void HudBindPipeline(command_list* cl, pipeline pipe) {
 enum OutKind : int { kOutOther, kOutHdr10, kOutSdr };
 std::atomic<int> g_outKind{kOutOther};
 
-void OnPresentHdr(command_queue*, swapchain* sc, const rect*, const rect*, uint32_t, const rect*) {
+std::atomic<uint64_t> g_presentQueue{0};  // native queue the game presents on
+
+// Whether <q> is the queue the game presents on (or that isn't known yet): our encode runs there, and
+// Streamline reads the inputs there, after the lists submitted before the Present.
+bool OnPresentQueue(command_queue* q) {
+    const uint64_t p = g_presentQueue.load(std::memory_order_relaxed);
+    return !p || q->get_native() == p;
+}
+
+// A list holding a HUD copy was submitted.
+void HudSubmitted(command_queue* q, const HudCopy& c) {  // g_mutex held
+    if (!OnPresentQueue(q)) {
+        static bool logged = false;
+        if (!logged) logged = true, Log("HUD-less frames: HUD pass submitted on another queue than the Present's: not used");
+        return;
+    }
+    const uint32_t frame = g_inputs.last != UINT32_MAX && g_inputs.last - g_frame < 2 ? g_inputs.last : g_frame;
+    g_hudReady[frame] = c;
+    while (g_hudReady.size() > 3) g_hudReady.erase(g_hudReady.begin());
+}
+
+void OnPresentHdr(command_queue* queue, swapchain* sc, const rect*, const rect*, uint32_t, const rect*) {
+    if (queue) g_presentQueue = queue->get_native();
     const resource bb = sc->get_current_back_buffer();
     const format f = bb.handle ? sc->get_device()->get_resource_desc(bb).texture.format : format::unknown;
     const color_space cs = sc->get_color_space();
@@ -1133,7 +1169,6 @@ void HudSetQueue(IUnknown* queue) {
 
 void OnBindRenderTargetsHud(command_list* cl, uint32_t count, const resource_view* rtvs, resource_view) {
     if (!HudOn()) return;
-    HudTouch(cl);
     ID3D12Resource* rt = nullptr;
     if (count && rtvs[0].handle) rt = reinterpret_cast<ID3D12Resource*>(cl->get_device()->get_resource_from_view(rtvs[0]).handle);
     std::lock_guard<std::mutex> lock(g_hudMutex);
@@ -1145,33 +1180,39 @@ void OnBindRenderTargetsHud(command_list* cl, uint32_t count, const resource_vie
     l->rt = rt;
 }
 
-bool OnDrawHud(command_list* cl, uint32_t, uint32_t, uint32_t, uint32_t) {
-    if (!HudOn()) return false;
-    HudTouch(cl);
+// The HUD target when this draw is ps1af8e6ca's.
+ID3D12Resource* HudCopyDrawTarget(command_list* cl) {
+    if (!HudOn()) return nullptr;
     std::lock_guard<std::mutex> lock(g_hudMutex);
     HudList* l = HudFind(cl);
-    if (l && l->copyPipe && !l->copyPending && l->rt) {
-        l->copyPending = true;
-        ++g_hudPending;
-    }
-    return false;
+    return l && l->copyPipe ? l->rt : nullptr;
 }
 
-bool OnDrawIndexedHud(command_list* cl, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) { return OnDrawHud(cl, 0, 0, 0, 0); }
+// ps1af8e6ca's draw is recorded here on the native list, then the copy right after it (returning true
+// skips ReShade's own call of the draw).
+bool OnDrawHud(command_list* cl, uint32_t vertices, uint32_t instances, uint32_t firstVertex, uint32_t firstInstance) {
+    ID3D12Resource* target = HudCopyDrawTarget(cl);
+    if (!target) return false;
+    reinterpret_cast<ID3D12GraphicsCommandList*>(cl->get_native())->DrawInstanced(vertices, instances, firstVertex, firstInstance);
+    HudCopyTarget(cl, target);
+    return true;
+}
 
-bool OnDispatchHud(command_list* cl, uint32_t, uint32_t, uint32_t) {
-    HudTouch(cl);
-    return false;
+bool OnDrawIndexedHud(command_list* cl, uint32_t indices, uint32_t instances, uint32_t firstIndex, int32_t vertexOffset,
+                      uint32_t firstInstance) {
+    ID3D12Resource* target = HudCopyDrawTarget(cl);
+    if (!target) return false;
+    reinterpret_cast<ID3D12GraphicsCommandList*>(cl->get_native())
+        ->DrawIndexedInstanced(indices, instances, firstIndex, vertexOffset, firstInstance);
+    HudCopyTarget(cl, target);
+    return true;
 }
 
 void HudResetList(command_list* cl) {
     {
         std::lock_guard<std::mutex> lock(g_hudMutex);
         auto it = g_hudLists.find(cl->get_native());
-        if (it != g_hudLists.end()) {
-            if (it->second.copyPending) --g_hudPending;
-            g_hudLists.erase(it);
-        }
+        if (it != g_hudLists.end()) g_hudLists.erase(it);
     }
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     g_hudCopied.erase(cl->get_native());
@@ -1201,14 +1242,8 @@ void OnBindTablesHud(command_list* cl, shader_stage stages, pipeline_layout layo
             uint32_t offset = 0;
             dev->get_descriptor_heap_offset(tables[i], range.binding + (18 - range.dx_register_index), 0, &heap, &offset);
             const buffer_range b = dt->get_buffer_range(heap, offset);
-            if (!b.buffer.handle || !IsLiveUpload(b.buffer.handle)) continue;
-            const resource_desc d = dev->get_resource_desc(b.buffer);
-            if (d.type != resource_type::buffer || b.offset + 80 > d.buffer.size) continue;
-            void* data = nullptr;
-            if (!dev->map_buffer_region(b.buffer, b.offset, 80, map_access::read_only, &data) || !data) continue;
             float f[20];
-            memcpy(f, data, sizeof(f));
-            dev->unmap_buffer_region(b.buffer);
+            if (!b.buffer.handle || !ReadUpload(dev, b.buffer.handle, b.offset, sizeof(f), f)) continue;
             uint32_t u[20];
             memcpy(u, f, sizeof(u));
             EncodeConstants e{};
@@ -1235,10 +1270,14 @@ void TagHudless(ID3D12Resource* frame);
 
 void HudBeforePresent() {  // g_mutex held
     g_encWanted = true;  // read the encode constants every frame: the game switches them in transitions
-    const int slot = g_hudReady.exchange(-1);
-    if (slot < 0 || !HudOn() || !g_token) return;
+    auto ready = g_hudReady.find(g_frame);
+    if (ready == g_hudReady.end()) return void(g_hudReady.erase(g_hudReady.begin(), g_hudReady.upper_bound(g_frame)));
+    const HudCopy copy = ready->second;
+    g_hudReady.erase(g_hudReady.begin(), g_hudReady.upper_bound(g_frame));
+    const int slot = copy.slot;
+    if (!HudOn() || !g_token) return;
     std::lock_guard<std::mutex> lock(g_hudPassMutex);
-    if (!g_hud.pso || !g_hud.copy[slot]) return;
+    if (copy.gen != g_hud.gen || !g_hud.pso || !g_hud.copy[slot]) return;
     const bool sdr = g_outKind == kOutSdr;
     if (sdr != (g_hud.copyDesc.Format == g_hud.outFormat)) return void(++g_tagWhy["HUD-less: copy doesn't match the output"]);
     if (sdr) return TagHudless(g_hud.copy[slot]);
@@ -1252,6 +1291,8 @@ void HudBeforePresent() {  // g_mutex held
     if (g_hud.fence->GetCompletedValue() < g_hud.slotFence[slot]) {
         g_hud.fence->SetEventOnCompletion(g_hud.slotFence[slot], g_hud.event);
         WaitForSingleObject(g_hud.event, 100);
+        if (g_hud.fence->GetCompletedValue() < g_hud.slotFence[slot])
+            return void(++g_tagWhy["HUD-less: GPU behind, frame skipped"]);  // the allocator is still in use
     }
     if (FAILED(g_hud.alloc[slot]->Reset()) || FAILED(g_hud.list->Reset(g_hud.alloc[slot], g_hud.pso))) {
         HudFail("resetting the command list", E_FAIL);
@@ -1293,7 +1334,7 @@ void TagHudless(ID3D12Resource* frame) {
     if (++g_hudTagged == 1) Log("HUD-less frames: first HUD-less frame tagged");
 }
 
-std::map<uint64_t, int>& HudCopied() { return g_hudCopied; }
+std::map<uint64_t, HudCopy>& HudCopied() { return g_hudCopied; }
 
 // ---------------------------------------------------------------- holding back the game window
 
@@ -1616,6 +1657,7 @@ void OnDestroyDevice(device* dev) {
     g_pending.clear();
     ReleaseCopies();
     ReleaseHud();
+    ReleaseRetired(true);
     if (!g_ready) return;
     g_ready = false;
     g_status = "shut down";
@@ -1680,16 +1722,20 @@ void GiveInputs(const PendingInputs& p) {
     if (++g_tagged == 1) Log("frame generation: first frame tagged (%ux%u)", p.rw, p.rh);
 }
 
-void OnExecute(command_queue*, command_list* cl) {
+void OnExecute(command_queue* q, command_list* cl) {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
-    std::map<uint64_t, int>& copied = HudCopied();
+    std::map<uint64_t, HudCopy>& copied = HudCopied();
     if (!copied.empty()) {
         auto h = copied.find(cl->get_native());
-        if (h != copied.end()) g_hudReady = h->second, copied.erase(h);
+        if (h != copied.end()) HudSubmitted(q, h->second), copied.erase(h);
     }
     if (g_pending.empty()) return;
     auto it = g_pending.find(cl->get_native());
     if (it == g_pending.end()) return;
+    if (!OnPresentQueue(q)) {  // not seen in RDR2; Streamline would read the copies unsynchronized
+        static bool logged = false;
+        if (!logged) logged = true, Log("frame generation: the DLSS call was submitted on another queue than the Present's");
+    }
     const PendingInputs p = it->second;
     g_pending.erase(it);
     if (g_ready && g_token) GiveInputs(p);
@@ -1754,7 +1800,7 @@ void RegisterFrameGen() {
     reshade::get_config_value(nullptr, RD_PRODUCT, "FrameGenMode", g_set.mode);
     if (g_set.mode < kOff || g_set.mode >= kModeCount) g_set.mode = kOff;
     reshade::get_config_value(nullptr, RD_PRODUCT, "ObjectSeparation", g_set.separation);
-    if (!(g_set.separation >= 1 && g_set.separation <= 100)) g_set.separation = 40;
+    if (!(g_set.separation >= 1 && g_set.separation <= 40)) g_set.separation = 40;  // the slider's range
     reshade::get_config_value(nullptr, RD_PRODUCT, "HudlessFrames", g_set.hudless);
     reshade::get_config_value(nullptr, RD_PRODUCT, "ReflexMode", g_set.reflex);
     if (g_set.reflex < 0 || g_set.reflex > 1) g_set.reflex = 0;
@@ -1778,7 +1824,6 @@ void RegisterFrameGen() {
     reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(&OnBindRenderTargetsHud);
     reshade::register_event<reshade::addon_event::draw>(&OnDrawHud);
     reshade::register_event<reshade::addon_event::draw_indexed>(&OnDrawIndexedHud);
-    reshade::register_event<reshade::addon_event::dispatch>(&OnDispatchHud);
     reshade::register_event<reshade::addon_event::present>(&OnPresentHdr);
 }
 
@@ -1797,7 +1842,6 @@ void UnregisterFrameGen() {
     reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(&OnBindRenderTargetsHud);
     reshade::unregister_event<reshade::addon_event::draw>(&OnDrawHud);
     reshade::unregister_event<reshade::addon_event::draw_indexed>(&OnDrawIndexedHud);
-    reshade::unregister_event<reshade::addon_event::dispatch>(&OnDispatchHud);
     reshade::unregister_event<reshade::addon_event::present>(&OnPresentHdr);
     Unpatch();
 }
@@ -1847,14 +1891,14 @@ void DrawFrameGenSettings() {
         reshade::set_config_value(nullptr, RD_PRODUCT, "ObjectSeparation", g_set.separation);
         Log("settings: object separation %.0f", g_set.separation);
     }
+    HelpMarker("How far apart in depth two things must be for frame generation to move them separately (NVIDIA's default 40). "
+               "Lower it if people moving in front of walls ghost.");
     if (ImGui::Checkbox("Steady HUD", &g_set.hudless)) {
         reshade::set_config_value(nullptr, RD_PRODUCT, "HudlessFrames", g_set.hudless);
         Log("settings: steady HUD %s", g_set.hudless ? "on" : "off");
     }
     HelpMarker("Also gives frame generation each frame without the HUD, so the HUD, minimap and prompts don't smear or "
                "wobble in generated frames.");
-    HelpMarker("How far apart in depth two things must be for frame generation to move them separately (NVIDIA's default 40). "
-               "Lower it if people moving in front of walls ghost.");
 }
 
 void DrawFrameGenStatus() {

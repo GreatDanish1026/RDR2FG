@@ -9,6 +9,7 @@ struct ID3D12Resource;
 
 namespace reshade::api {
 struct command_list;
+struct device;
 }  // namespace reshade::api
 
 namespace rd {
@@ -17,7 +18,8 @@ namespace rd {
 void Log(const char* fmt, ...);
 std::string Format(const char* fmt, ...);
 const std::wstring& ExeDir();
-bool IsLiveUpload(uint64_t buffer);  // an upload-heap buffer alive now (safe to map)
+// Reads <size> bytes of an upload-heap buffer if it is alive (never one being freed meanwhile).
+bool ReadUpload(reshade::api::device* dev, uint64_t buffer, uint64_t offset, size_t size, void* out);
 
 // ngx.cpp
 void InstallNgxHooks();  // add-on load: watches for _nvngx.dll (the driver's NGX)
