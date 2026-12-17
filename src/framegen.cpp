@@ -1209,7 +1209,8 @@ void OnBindTablesHud(command_list* cl, shader_stage stages, pipeline_layout layo
             std::lock_guard<std::mutex> lock(g_encMutex);
             const bool changed = !g_encKnown || memcmp(&e, &g_enc, sizeof(e)) != 0 || lut != g_lutOn;
             g_enc = e, g_lutOn = lut, g_encKnown = true;
-            if (changed)
+            static int logs = 0;
+            if (changed && logs++ < 20)
                 Log("HUD-less frames: encode constants: scale %.3f, PQ normalization %.1f, %s input (decode %.4f %.4f %.4f %.4f), LUT %s",
                     e.c0[0], e.c3[3], e.flags[0] ? "linear" : "encoded", e.c2[3], e.c3[0], e.c3[1], e.c3[2],
                     lut ? "ON: HUD-less frames off" : "off");
@@ -1221,7 +1222,7 @@ void OnBindTablesHud(command_list* cl, shader_stage stages, pipeline_layout layo
 // At the Present: encode this frame's copy on our command list (the swapchain's queue runs it after the
 // game's work) and tag it for the frame being presented.
 void HudBeforePresent() {  // g_mutex held
-    if (g_presents % 120 == 0) g_encWanted = true;
+    g_encWanted = true;  // read the encode constants every frame: the game switches them in transitions
     const int slot = g_hudReady.exchange(-1);
     if (slot < 0 || !HudOn() || !g_token) return;
     EncodeConstants e;
