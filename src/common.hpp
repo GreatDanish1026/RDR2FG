@@ -21,6 +21,13 @@ const std::wstring& ExeDir();
 // Reads <size> bytes of an upload-heap buffer if it is alive (never one being freed meanwhile).
 bool ReadUpload(reshade::api::device* dev, uint64_t buffer, uint64_t offset, size_t size, void* out);
 
+// vkprobe.cpp (vulkan branch): records the game on Vulkan
+void RegisterVkProbe();  // before InstallNgxHooks: reads the game's API setting
+void UnregisterVkProbe();
+bool VkProbeOn();
+std::string VkProbeStatus();
+void VkProbeDlss(void* cmd, const std::string& summary);  // the game's DLSS call on Vulkan
+
 // ngx.cpp
 void InstallNgxHooks();  // add-on load: watches for _nvngx.dll (the driver's NGX)
 void RemoveNgxHooks();
@@ -37,6 +44,7 @@ void UnregisterFrameGen();
 void FrameGenOnDlss(reshade::api::command_list* cl, ID3D12Resource* depth, ID3D12Resource* motion, uint32_t rw, uint32_t rh,
                     float jx, float jy, bool reset);
 std::string FrameGenHeadline(bool* warn);
+bool IsCameraBlock(const float* d);  // 512 bytes shaped like the game's camera block
 void DrawFrameGenSettings();
 void DrawFrameGenStatus();
 

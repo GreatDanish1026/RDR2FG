@@ -1808,6 +1808,8 @@ void FrameGenOnDlss(command_list* cl, ID3D12Resource* depth, ID3D12Resource* mot
     g_pending[cl->get_native()] = p;
 }
 
+bool IsCameraBlock(const float* d) { return CameraLayout(d); }
+
 void RegisterFrameGen() {
     reshade::get_config_value(nullptr, RD_PRODUCT, "FrameGenMode", g_set.mode);
     if (g_set.mode < kOff || g_set.mode >= kModeCount) g_set.mode = kOff;
