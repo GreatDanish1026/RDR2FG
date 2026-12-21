@@ -187,3 +187,26 @@ ReShade as a Vulkan layer; the game on Vulkan, SDR (B8G8R8A8_UNORM, sRGB), DLSS 
   draws it into the back buffer, then the HUD and minimap draw on top (vsefb419d1 ps7512512b, vs2d876309
   ps5105ff26). HUD-less frame = the back buffer right after ps6d475d0b, as on D3D12 in SDR.
 - Not yet seen: HDR on Vulkan.
+
+## 14. Frame generation on Vulkan (1.1.0)
+
+- Streamline starts (slInit, renderAPI Vulkan) at the first vkGetInstanceProcAddr call from RDR2.exe with an
+  instance; at the game's vkCreateDevice the add-on adds what slGetFeatureRequirements lists (DLSS-G: 1 graphics
+  + 2 compute queues in family 0 after the game's, 1 optical-flow queue in family 5, VK_NV_optical_flow,
+  low_latency2, timeline semaphores, sync2, ...), plus VK_EXT_private_data, then calls slSetVulkanInfo. The
+  game makes several instances at start; the one used is the newest RDR2.exe created before its device.
+- The game's real instance may predate the add-on, so its device is Vulkan 1.1: Streamline asks for 1.3 core
+  names (vkCreatePrivateDataSlot, vkQueueSubmit2, ...) and gets the KHR/EXT function when the core one is null.
+- Streamline's vkCreateWin32SurfaceKHR crashes before slSetVulkanInfo (its instance table is empty): the game's
+  surfaces are made as usual, and at its swapchain Streamline makes a second surface for the same window and the
+  swapchain is made on that one.
+- The game acquires with vkAcquireNextImage2KHR, which Streamline doesn't intercept: it goes to Streamline's
+  vkAcquireNextImageKHR (the real swapchain has 6 images, the game knows 3).
+- On Vulkan the driver also makes a D3D12 device and DXGI swapchain of its own: the D3D12 path ignores them.
+- Inputs: right after the game's DLSS call, depth (a depth-only view of its D32S8 image, tagged
+  DEPTH_STENCIL_READ_ONLY_OPTIMAL) and motion vectors (SHADER_READ_ONLY_OPTIMAL) are tagged eOnlyValidNow on its
+  command buffer; the camera comes from compute descriptor-set binds (set binding 0, a 272-byte block in the
+  mapped uniform ring), matched to the DLSS jitter.
+- Steady HUD: ps6d475d0b's draw into the back buffer ends a command buffer (the HUD is drawn in another); at the
+  game's vkEndCommandBuffer the back buffer is tagged HUDLessColor (eOnlyValidNow, COLOR_ATTACHMENT_OPTIMAL).
+- ReShade.ini VulkanCapture=1 turns the frame capture (F10) back on.

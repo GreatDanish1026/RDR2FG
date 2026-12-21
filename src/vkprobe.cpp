@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "common.hpp"
+#include "version.h"
 #include "../third_party/reshade/utils/descriptor_tracking.hpp"
 
 namespace {
@@ -173,6 +174,7 @@ uint64_t g_capLines = 0;
 std::set<uint32_t> g_capShaders;
 bool g_keyDown = false;
 std::string g_probeStatus = "Vulkan probe: waiting for the game's Vulkan device";
+bool g_captureOn = false;  // ReShade.ini [RDR2FG] VulkanCapture=1: the frame capture (F10) for development
 
 uint32_t Fnv(const void* data, size_t n) {
     const uint8_t* p = static_cast<const uint8_t*>(data);
@@ -218,12 +220,7 @@ VkResult __stdcall D_CreateInstance(const VkInstInfo* ci, const void* alloc, voi
                 List(ci->extCount, ci->exts).c_str(), Chain(ci->pNext).c_str());
     }
     void* ret = _ReturnAddress();
-    const VkInstInfo* use = o.first ? static_cast<const VkInstInfo*>(rd::VkFgBeforeCreateInstance(ci, ret)) : ci;
-    VkResult r = o_CreateInstance(use, alloc, out);
-    if (use != ci && r != 0) {
-        rd::Log("vk: vkCreateInstance with Vulkan 1.3 -> %d; trying again as the game asked", r);
-        r = o_CreateInstance(ci, alloc, out);
-    }
+    const VkResult r = o_CreateInstance(ci, alloc, out);
     if (o.first && r == 0 && out) rd::VkFgOnCreateInstance(*out, ret);
     if (o.first) rd::Log("vk: vkCreateInstance -> %d, instance %p", r, out ? *out : nullptr);
     return r;
@@ -606,7 +603,7 @@ void OnInitPipeline(device* dev, pipeline_layout, uint32_t count, const pipeline
             const uint32_t h = Fnv(s.code, s.code_size);
             names += rd::Format("%s%ss%08x", names.empty() ? "" : " ", c, h);
             hashes.push_back(h);
-            if (!g_spirv.count(h) && g_spirvBytes + s.code_size <= (256u << 20)) {
+            if (g_captureOn && !g_spirv.count(h) && g_spirvBytes + s.code_size <= (256u << 20)) {
                 const uint8_t* b = static_cast<const uint8_t*>(s.code);
                 g_spirv[h] = {c[0], std::vector<uint8_t>(b, b + s.code_size)};
                 g_spirvBytes += s.code_size;
@@ -825,7 +822,7 @@ std::atomic<uint64_t> g_presentCount{0};
 void OnPresent(command_queue* q, swapchain* sc, const rect*, const rect*, uint32_t, const rect*) {
     if (sc->get_device()->get_api() != device_api::vulkan) return;
     const uint64_t n = ++g_presentCount;
-    if (n == 1 || n % 3000 == 0)
+    if (n == 1)
         rd::Log("vk: Present #%llu seen (queue %llx, device %p)", static_cast<unsigned long long>(n), static_cast<unsigned long long>(q->get_native()),
                 reinterpret_cast<void*>(sc->get_device()->get_native()));
     const int state = g_capture.load();
@@ -844,6 +841,7 @@ void OnPresent(command_queue* q, swapchain* sc, const rect*, const rect*, uint32
             ResDesc(sc->get_device(), bb).c_str());
         return;
     }
+    if (!g_captureOn) return;
     const bool down = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
     if (down && !g_keyDown) {
         g_capture = 1;
@@ -905,7 +903,8 @@ namespace rd {
 void RegisterVkProbe() {
     g_vkGame = GameOnVulkan();
     if (!g_vkGame) return;
-    Log("vk: the game's settings say Vulkan: Vulkan probe on (F10 captures a frame)");
+    reshade::get_config_value(nullptr, RD_PRODUCT, "VulkanCapture", g_captureOn);
+    Log("vk: the game's settings say Vulkan%s", g_captureOn ? ": frame capture on (F10)" : "");
     VkFgRegister();
     MH_Initialize();  // InstallNgxHooks, next, accepts MinHook already initialised
     if (HMODULE vk = GetModuleHandleW(L"vulkan-1.dll")) {
@@ -921,10 +920,12 @@ void RegisterVkProbe() {
     reshade::register_event<reshade::addon_event::destroy_pipeline>(&OnDestroyPipeline);
     reshade::register_event<reshade::addon_event::bind_pipeline>(&OnBindPipeline);
     reshade::register_event<reshade::addon_event::begin_render_pass>(&OnBeginRenderPass);
-    reshade::register_event<reshade::addon_event::end_render_pass>(&OnEndRenderPass);
-    reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(&OnBindTargets);
     reshade::register_event<reshade::addon_event::draw>(&OnDraw);
     reshade::register_event<reshade::addon_event::reset_command_list>(&OnResetCmd);
+    reshade::register_event<reshade::addon_event::present>(&OnPresent);
+    if (!g_captureOn) return;  // the rest only record the capture
+    reshade::register_event<reshade::addon_event::end_render_pass>(&OnEndRenderPass);
+    reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(&OnBindTargets);
     reshade::register_event<reshade::addon_event::draw_indexed>(&OnDrawIndexed);
     reshade::register_event<reshade::addon_event::dispatch>(&OnDispatch);
     reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(&OnIndirect);
@@ -935,7 +936,6 @@ void RegisterVkProbe() {
     reshade::register_event<reshade::addon_event::push_constants>(&OnPushConstants);
     reshade::register_event<reshade::addon_event::push_descriptors>(&OnPushDescriptors);
     reshade::register_event<reshade::addon_event::execute_command_list>(&OnExecute);
-    reshade::register_event<reshade::addon_event::present>(&OnPresent);
 }
 
 void UnregisterVkProbe() {
@@ -954,6 +954,7 @@ void UnregisterVkProbe() {
 }
 
 bool VkProbeOn() { return g_vkGame; }
+bool VkCaptureOn() { return g_vkGame && g_captureOn; }
 void VkProbeArm() {
     if (g_capture.load() != 0) return;
     g_capture = 1;

@@ -105,7 +105,7 @@ void DrawOverlay(effect_runtime*) {
     if (warn) ImGui::TextColored(ImVec4(1.0f, 0.7f, 0.3f, 1.0f), "%s", fg.c_str());
     else ImGui::TextUnformatted(fg.c_str());
     ImGui::TextUnformatted(rd::NgxHeadline().c_str());
-    if (rd::VkProbeOn()) {
+    if (rd::VkCaptureOn()) {
         ImGui::TextColored(ImVec4(0.6f, 0.8f, 1.0f, 1.0f), "%s", rd::VkProbeStatus().c_str());
         if (ImGui::Button("Capture a frame (Vulkan probe)")) rd::VkProbeArm();
     }

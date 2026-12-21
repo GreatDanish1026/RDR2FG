@@ -311,23 +311,6 @@ std::string VkFgStatus() {
     return "Vulkan frame generation: " + g_status;
 }
 
-// Streamline's frame generation needs Vulkan 1.3 functions (vkCreatePrivateDataSlot); the game asks
-// for 1.1. Its instances are made asking for 1.3 (device functions follow the instance's version).
-VkApplicationInfo g_app{};
-VkInstanceCreateInfo g_instCi{};
-const void* VkFgBeforeCreateInstance(const void* ciIn, void* ret) {
-    const auto* ci = static_cast<const VkInstanceCreateInfo*>(ciIn);
-    if (!ci || g_mode == 0 || g_device || !FromExe(ret)) return ciIn;
-    if (ci->pApplicationInfo && ci->pApplicationInfo->apiVersion >= VK_API_VERSION_1_3) return ciIn;
-    std::lock_guard<std::recursive_mutex> lock(g_mutex);
-    g_app = ci->pApplicationInfo ? *ci->pApplicationInfo : VkApplicationInfo{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-    g_app.apiVersion = VK_API_VERSION_1_3;
-    g_instCi = *ci;
-    g_instCi.pApplicationInfo = &g_app;
-    Log("vkfg: the game's Vulkan instance asks for Vulkan 1.3 (Streamline needs it)");
-    return &g_instCi;
-}
-
 // The game makes several instances at start (the device goes on the last one before it): the newest
 // one RDR2.exe created is the one given to Streamline.
 void VkFgOnCreateInstance(void* instance, void* ret) {
@@ -747,10 +730,7 @@ VKAPI_ATTR VkResult VKAPI_CALL W_GetImages(VkDevice dev, VkSwapchainKHR sc, uint
 VKAPI_ATTR VkResult VKAPI_CALL W_Acquire(VkDevice dev, VkSwapchainKHR sc, uint64_t timeout, VkSemaphore sem, VkFence fence, uint32_t* index) {
     if (dev == g_device && Ours(sc))
         if (auto p = DeviceProxy<PFN_vkAcquireNextImageKHR>("vkAcquireNextImageKHR")) {
-            const VkResult r = p(dev, sc, timeout, sem, fence, index);
-            static std::atomic<int> logged{0};
-            if (logged++ < 12) rd::Log("vkfg: acquire on swapchain %p -> %d, image %u", reinterpret_cast<void*>(sc), r, index ? *index : 999);
-            return r;
+            return p(dev, sc, timeout, sem, fence, index);
         }
     return o.acquire(dev, sc, timeout, sem, fence, index);
 }
@@ -759,11 +739,7 @@ VKAPI_ATTR VkResult VKAPI_CALL W_Acquire(VkDevice dev, VkSwapchainKHR sc, uint64
 VKAPI_ATTR VkResult VKAPI_CALL W_Acquire2(VkDevice dev, const VkAcquireNextImageInfoKHR* info, uint32_t* index) {
     if (dev == g_device && info && Ours(info->swapchain))
         if (auto p = DeviceProxy<PFN_vkAcquireNextImageKHR>("vkAcquireNextImageKHR")) {
-            const VkResult r = p(dev, info->swapchain, info->timeout, info->semaphore, info->fence, index);
-            static std::atomic<int> logged{0};
-            if (logged++ < 12)
-                rd::Log("vkfg: acquire (2) on swapchain %p -> %d, image %u", reinterpret_cast<void*>(info->swapchain), r, index ? *index : 999);
-            return r;
+            return p(dev, info->swapchain, info->timeout, info->semaphore, info->fence, index);
         }
     return o.acquire2(dev, info, index);
 }

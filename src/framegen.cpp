@@ -1998,6 +1998,10 @@ void DrawFrameGenSettings() {
 }
 
 void DrawFrameGenStatus() {
+    if (VkProbeOn()) {
+        ImGui::TextWrapped("%s", VkFgStatus().c_str());
+        return;
+    }
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     if (!g_ready) {
         ImGui::TextDisabled("Streamline: %s", g_status.c_str());

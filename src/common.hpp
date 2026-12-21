@@ -27,7 +27,8 @@ bool ReadUpload(reshade::api::device* dev, uint64_t buffer, uint64_t offset, siz
 // vkprobe.cpp (vulkan branch): records the game on Vulkan
 void RegisterVkProbe();  // before InstallNgxHooks: reads the game's API setting
 void UnregisterVkProbe();
-bool VkProbeOn();
+bool VkProbeOn();  // the game is on Vulkan
+bool VkCaptureOn();  // and the development frame capture is on (ReShade.ini VulkanCapture=1)
 void VkProbeArm();  // capture the next frame
 std::string VkProbeStatus();
 void VkProbeDlss(void* cmd, const std::string& summary);  // the game's DLSS call on Vulkan
@@ -53,7 +54,6 @@ void PinAndLogCrashes();  // framegen.cpp
 std::string VkFgStatus();
 void VkFgOnInstance(void* instance, void* ret);
 void VkFgOnCreateInstance(void* instance, void* ret);
-const void* VkFgBeforeCreateInstance(const void* createInfo, void* ret);
 const void* VkFgBeforeCreateDevice(void* phys, const void* createInfo);
 void VkFgAfterCreateDevice(void* device, int result);
 void* VkFgWrap(const char* name, void* fn, void* ret);
