@@ -543,6 +543,7 @@ struct Originals {
     PFN_vkDestroySwapchainKHR destroySwapchain = nullptr;
     PFN_vkGetSwapchainImagesKHR getImages = nullptr;
     PFN_vkAcquireNextImageKHR acquire = nullptr;
+    PFN_vkAcquireNextImage2KHR acquire2 = nullptr;
     PFN_vkQueuePresentKHR present = nullptr;
     PFN_vkDeviceWaitIdle waitIdle = nullptr;
 } o;
@@ -685,6 +686,19 @@ VKAPI_ATTR VkResult VKAPI_CALL W_Acquire(VkDevice dev, VkSwapchainKHR sc, uint64
         }
     return o.acquire(dev, sc, timeout, sem, fence, index);
 }
+// The game acquires with vkAcquireNextImage2KHR, which Streamline doesn't intercept: on its swapchains
+// it goes to Streamline's vkAcquireNextImageKHR (the real swapchain has more images than the game's).
+VKAPI_ATTR VkResult VKAPI_CALL W_Acquire2(VkDevice dev, const VkAcquireNextImageInfoKHR* info, uint32_t* index) {
+    if (dev == g_device && info && Ours(info->swapchain))
+        if (auto p = DeviceProxy<PFN_vkAcquireNextImageKHR>("vkAcquireNextImageKHR")) {
+            const VkResult r = p(dev, info->swapchain, info->timeout, info->semaphore, info->fence, index);
+            static std::atomic<int> logged{0};
+            if (logged++ < 12)
+                rd::Log("vkfg: acquire (2) on swapchain %p -> %d, image %u", reinterpret_cast<void*>(info->swapchain), r, index ? *index : 999);
+            return r;
+        }
+    return o.acquire2(dev, info, index);
+}
 VKAPI_ATTR VkResult VKAPI_CALL W_WaitIdle(VkDevice dev) {
     if (dev == g_device)
         if (auto p = DeviceProxy<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")) return p(dev);
@@ -776,6 +790,7 @@ void* VkFgWrap(const char* name, void* fn, void* ret) {
         {"vkDestroySwapchainKHR", reinterpret_cast<void**>(&o.destroySwapchain), reinterpret_cast<void*>(&W_DestroySwapchain)},
         {"vkGetSwapchainImagesKHR", reinterpret_cast<void**>(&o.getImages), reinterpret_cast<void*>(&W_GetImages)},
         {"vkAcquireNextImageKHR", reinterpret_cast<void**>(&o.acquire), reinterpret_cast<void*>(&W_Acquire)},
+        {"vkAcquireNextImage2KHR", reinterpret_cast<void**>(&o.acquire2), reinterpret_cast<void*>(&W_Acquire2)},
         {"vkQueuePresentKHR", reinterpret_cast<void**>(&o.present), reinterpret_cast<void*>(&W_Present)},
         {"vkDeviceWaitIdle", reinterpret_cast<void**>(&o.waitIdle), reinterpret_cast<void*>(&W_WaitIdle)},
     };
