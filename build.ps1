@@ -2,12 +2,14 @@
 # MSVC is required: ReShade is built with it, and MinGW returns API structs differently.
 # Usage: .\build.ps1 [-Install] [-Package] [-GameBin <folder of RDR2.exe>]
 #   -Package  makes bin\release\RDR2FG-<version>.zip (add-on, window-hold DLL, Streamline runtime).
-#   -Install  copies the add-on next to RDR2.exe (game closed). When the folder has no ReShade yet,
-#             also installs ReShade 6.9.0 with add-on support as dxgi.dll (copied from -ReShadeDll)
+#   -Install  copies the add-on next to RDR2.exe (game closed). With -InstallReShade and no dxgi.dll in
+#             the folder, also installs ReShade with add-on support as dxgi.dll (copied from -ReShadeDll);
+#             never by itself, since ReShade may be installed as a Vulkan layer instead
 #             and a starter ReShade.ini.
 param(
     [switch]$Install,
     [switch]$Package,
+    [switch]$InstallReShade,
     [string]$GameBin = "E:\SteamLibrary\steamapps\common\Red Dead Redemption 2",
     [string]$ReShadeDll = "E:\SteamLibrary\steamapps\common\Devil May Cry 5\dxgi.dll"
 )
@@ -36,8 +38,8 @@ $cmd = @(
     # The HUD-less encode compute shader, embedded as src\hudless_cs.h (g_hudlessCS).
     "fxc /nologo /T cs_5_0 /E main /O3 /Fh `"$root\src\hudless_cs.h`" /Vn g_hudlessCS `"$root\src\hudless.hlsl`" >nul",
     ("cl /nologo /std:c++17 /O2 /EHsc /MT /W3 /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX " +
-     "/I `"$root\third_party\imgui`" /I `"$root\third_party\reshade\include`" /I `"$root\third_party\dlss\include`" /I `"$root\third_party\minhook\include`" /I `"$root\third_party\streamline\include`" " +
-     "/Fo`"$obj\\`" `"$root\src\main.cpp`" `"$root\src\ngx.cpp`" `"$root\src\framegen.cpp`" `"$root\third_party\reshade\utils\descriptor_tracking.cpp`" $minhook user32.lib advapi32.lib ole32.lib shell32.lib d3d12.lib dxgi.lib " +
+     "/I `"$root\third_party\imgui`" /I `"$root\third_party\reshade\include`" /I `"$root\third_party\dlss\include`" /I `"$root\third_party\minhook\include`" /I `"$root\third_party\streamline\include`" /I `"$root\third_party\vulkan\include`" " +
+     "/Fo`"$obj\\`" `"$root\src\main.cpp`" `"$root\src\ngx.cpp`" `"$root\src\framegen.cpp`" `"$root\src\vkprobe.cpp`" `"$root\src\vkfg.cpp`" `"$root\third_party\reshade\utils\descriptor_tracking.cpp`" $minhook user32.lib advapi32.lib ole32.lib shell32.lib d3d12.lib dxgi.lib " +
      "/link /DLL /OUT:`"$addon`" /PDB:`"$obj\RDR2FG.pdb`" /DEBUG")
 ) -join " && "
 cmd /c $cmd
@@ -78,7 +80,7 @@ if ($Install) {
     Copy-Item "$root\third_party\streamline\license.txt" "$GameBin\streamline\streamline.license.txt" -Force
     Copy-Item "$root\third_party\streamline\licenses\reflex.license.txt" "$GameBin\streamline" -Force
     Write-Host "Installed Streamline to $GameBin\streamline"
-    if (-not (Test-Path "$GameBin\dxgi.dll")) {
+    if ($InstallReShade -and -not (Test-Path "$GameBin\dxgi.dll")) {
         if (-not (Test-Path $ReShadeDll)) { throw "ReShade not found at $ReShadeDll (pass -ReShadeDll)" }
         Copy-Item $ReShadeDll "$GameBin\dxgi.dll"
         Write-Host "Installed ReShade $((Get-Item $ReShadeDll).VersionInfo.FileVersion) as dxgi.dll"

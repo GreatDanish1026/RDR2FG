@@ -442,6 +442,122 @@ bool Hook(HMODULE m, const char* name, void* detour, void** original, std::strin
     return s == MH_OK;
 }
 
+// ---------------------------------------------------------------- Vulkan (probe, vulkan branch)
+//
+// The game's DLSS on Vulkan: logged only (vkprobe.cpp). A resource parameter is an
+// NVSDK_NGX_Resource_VK: image view, image, subresource range, VkFormat, width, height, then the type
+// (0 image view, 1 buffer) and whether it's writable.
+struct NgxResVk {
+    uint64_t view, image;
+    uint32_t aspect, baseMip, mips, baseLayer, layers;
+    uint32_t format, w, h;
+    uint32_t type;
+    bool rw;
+};
+static_assert(sizeof(NgxResVk) == 56, "NVSDK_NGX_Resource_VK layout");
+
+using VkCreateFn = NVSDK_NGX_Result (*)(void*, NVSDK_NGX_Feature, NVSDK_NGX_Parameter*, NVSDK_NGX_Handle**);
+using VkCreate1Fn = NVSDK_NGX_Result (*)(void*, void*, NVSDK_NGX_Feature, NVSDK_NGX_Parameter*, NVSDK_NGX_Handle**);
+using VkEvaluateFn = NVSDK_NGX_Result (*)(void*, const NVSDK_NGX_Handle*, const NVSDK_NGX_Parameter*, void*);
+VkCreateFn o_VkCreate[1];
+VkCreate1Fn o_VkCreate1[1];
+VkEvaluateFn o_VkEvaluate[1];
+ReleaseFn o_VkRelease[1];
+std::atomic<uint64_t> g_vkEvaluates{0};
+
+std::string VkRes(const NVSDK_NGX_Parameter* p, const char* name) {
+    void* v = nullptr;
+    if (!Get(p, name, &v) || !v) return "none";
+    const NgxResVk* r = static_cast<const NgxResVk*>(v);
+    if (r->type == 1) return rd::Format("buffer %llx", static_cast<unsigned long long>(r->view));
+    return rd::Format("image %llx view %llx %ux%u vkfmt %u aspect 0x%x mips %u+%u layers %u+%u%s", static_cast<unsigned long long>(r->image),
+                      static_cast<unsigned long long>(r->view), r->w, r->h, r->format, r->aspect, r->baseMip, r->mips, r->baseLayer, r->layers,
+                      r->rw ? " rw" : "");
+}
+
+std::string VkCreateSummary(NVSDK_NGX_Feature feature, const NVSDK_NGX_Parameter* p) {
+    unsigned w = 0, h = 0, ow = 0, oh = 0;
+    int flags = 0, quality = 0;
+    Get(p, NVSDK_NGX_Parameter_Width, &w);
+    Get(p, NVSDK_NGX_Parameter_Height, &h);
+    Get(p, NVSDK_NGX_Parameter_OutWidth, &ow);
+    Get(p, NVSDK_NGX_Parameter_OutHeight, &oh);
+    Get(p, NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, &flags);
+    Get(p, NVSDK_NGX_Parameter_PerfQualityValue, &quality);
+    return rd::Format("%s (%d): render %ux%u -> %ux%u, quality %d, flags %s", FeatureName(feature), feature, w, h, ow, oh, quality,
+                      FlagNames(flags).c_str());
+}
+
+template <int K>
+NVSDK_NGX_Result D_VkCreate(void* cmd, NVSDK_NGX_Feature f, NVSDK_NGX_Parameter* p, NVSDK_NGX_Handle** out) {
+    const NVSDK_NGX_Result r = o_VkCreate[K](cmd, f, p, out);
+    rd::Log("NGX VULKAN_CreateFeature %s -> 0x%x, handle %u, cmd %p, from %s", VkCreateSummary(f, p).c_str(), static_cast<unsigned>(r),
+            NVSDK_NGX_SUCCEED(r) && out && *out ? HandleId(*out) : 0, cmd, CallerModule(_ReturnAddress()).c_str());
+    return r;
+}
+
+template <int K>
+NVSDK_NGX_Result D_VkCreate1(void* dev, void* cmd, NVSDK_NGX_Feature f, NVSDK_NGX_Parameter* p, NVSDK_NGX_Handle** out) {
+    const NVSDK_NGX_Result r = o_VkCreate1[K](dev, cmd, f, p, out);
+    rd::Log("NGX VULKAN_CreateFeature1 %s -> 0x%x, handle %u, device %p cmd %p, from %s", VkCreateSummary(f, p).c_str(),
+            static_cast<unsigned>(r), NVSDK_NGX_SUCCEED(r) && out && *out ? HandleId(*out) : 0, dev, cmd,
+            CallerModule(_ReturnAddress()).c_str());
+    return r;
+}
+
+template <int K>
+NVSDK_NGX_Result D_VkEvaluate(void* cmd, const NVSDK_NGX_Handle* h, const NVSDK_NGX_Parameter* p, void* cb) {
+    const uint64_t n = ++g_vkEvaluates;
+    float jx = 0, jy = 0, mvx = 0, mvy = 0, preExp = 0;
+    int reset = 0;
+    unsigned sw = 0, sh = 0, w = 0, h2 = 0;
+    Get(p, NVSDK_NGX_Parameter_Jitter_Offset_X, &jx);
+    Get(p, NVSDK_NGX_Parameter_Jitter_Offset_Y, &jy);
+    Get(p, NVSDK_NGX_Parameter_MV_Scale_X, &mvx);
+    Get(p, NVSDK_NGX_Parameter_MV_Scale_Y, &mvy);
+    Get(p, NVSDK_NGX_Parameter_Reset, &reset);
+    Get(p, NVSDK_NGX_Parameter_DLSS_Pre_Exposure, &preExp);
+    Get(p, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, &sw);
+    Get(p, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, &sh);
+    Get(p, NVSDK_NGX_Parameter_Width, &w);
+    Get(p, NVSDK_NGX_Parameter_Height, &h2);
+    const std::string res = "color [" + VkRes(p, NVSDK_NGX_Parameter_Color) + "] output [" + VkRes(p, NVSDK_NGX_Parameter_Output) +
+                            "] depth [" + VkRes(p, NVSDK_NGX_Parameter_Depth) + "] motion [" + VkRes(p, NVSDK_NGX_Parameter_MotionVectors) +
+                            "] exposure [" + VkRes(p, NVSDK_NGX_Parameter_ExposureTexture) + "] bias mask [" +
+                            VkRes(p, NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask) + "] transparency [" +
+                            VkRes(p, NVSDK_NGX_Parameter_TransparencyMask) + "]";
+    const std::string summary = rd::Format("handle %u, subrect %ux%u, Width/Height %ux%u, jitter %.4f,%.4f px, mv scale %.4g,%.4g, reset %d, "
+                                           "pre-exposure %.4g; ",
+                                           HandleId(h), sw, sh, w, h2, jx, jy, mvx, mvy, reset, preExp) +
+                                res;
+    static std::string last;
+    static int changes = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        // A new line when the resources change (not the jitter).
+        if ((res != last || n == 1) && changes++ < 20)
+            rd::Log("NGX VULKAN_EvaluateFeature #%llu (cmd %p, from %s): %s", static_cast<unsigned long long>(n), cmd,
+                    CallerModule(_ReturnAddress()).c_str(), summary.c_str());
+        last = res;
+    }
+    rd::VkProbeDlss(cmd, summary);
+    const NVSDK_NGX_Result r = o_VkEvaluate[K](cmd, h, p, cb);
+    if (NVSDK_NGX_SUCCEED(r) && FromGame(_ReturnAddress())) {
+        void* depth = nullptr;
+        void* motion = nullptr;
+        Get(p, NVSDK_NGX_Parameter_Depth, &depth);
+        Get(p, NVSDK_NGX_Parameter_MotionVectors, &motion);
+        rd::VkFgOnDlss(cmd, depth, motion, sw ? sw : w, sh ? sh : h2, jx, jy, reset != 0);
+    }
+    return r;
+}
+
+template <int K>
+NVSDK_NGX_Result D_VkRelease(NVSDK_NGX_Handle* h) {
+    rd::Log("NGX VULKAN_ReleaseFeature handle %u, from %s", HandleId(h), CallerModule(_ReturnAddress()).c_str());
+    return o_VkRelease[K](h);
+}
+
 template <int K>
 bool HookModule(HMODULE m, std::string* err) {
     bool ok = Hook(m, "NVSDK_NGX_D3D12_EvaluateFeature", reinterpret_cast<void*>(&D_Evaluate<K>),
@@ -454,6 +570,12 @@ bool HookModule(HMODULE m, std::string* err) {
          reinterpret_cast<void**>(&o_InitProject[K]), err);
     Hook(m, "NVSDK_NGX_D3D12_Shutdown", reinterpret_cast<void*>(&D_Shutdown<K>), reinterpret_cast<void**>(&o_Shutdown[K]), err);
     Hook(m, "NVSDK_NGX_D3D12_Shutdown1", reinterpret_cast<void*>(&D_Shutdown1<K>), reinterpret_cast<void**>(&o_Shutdown1[K]), err);
+    if (rd::VkProbeOn()) {  // Vulkan probe: the game's DLSS on Vulkan, logged
+        Hook(m, "NVSDK_NGX_VULKAN_EvaluateFeature", reinterpret_cast<void*>(&D_VkEvaluate<K>), reinterpret_cast<void**>(&o_VkEvaluate[K]), err);
+        Hook(m, "NVSDK_NGX_VULKAN_CreateFeature", reinterpret_cast<void*>(&D_VkCreate<K>), reinterpret_cast<void**>(&o_VkCreate[K]), err);
+        Hook(m, "NVSDK_NGX_VULKAN_CreateFeature1", reinterpret_cast<void*>(&D_VkCreate1<K>), reinterpret_cast<void**>(&o_VkCreate1[K]), err);
+        Hook(m, "NVSDK_NGX_VULKAN_ReleaseFeature", reinterpret_cast<void*>(&D_VkRelease<K>), reinterpret_cast<void**>(&o_VkRelease[K]), err);
+    }
     const MH_STATUS s = MH_ApplyQueued();
     if (s != MH_OK) {
         if (err) *err += rd::Format("apply: %s; ", MH_StatusToString(s));
@@ -555,7 +677,7 @@ void NgxSeeList(command_list* cl) {
 
 std::string NgxHeadline() {
     std::lock_guard<std::mutex> lock(g_mutex);
-    const uint64_t n = g_evaluates.load();
+    const uint64_t n = g_evaluates.load() + g_vkEvaluates.load();
     if (!g_driverHooked) return "NGX: not hooked yet (driver NGX not loaded)";
     if (!g_hookError.empty()) return "NGX: hook error: " + g_hookError;
     if (!n) return "NGX: hooked, no DLSS call seen yet (DLSS on in the game's settings?)";

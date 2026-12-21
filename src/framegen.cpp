@@ -58,6 +58,7 @@
 using namespace reshade::api;
 
 namespace rd {
+bool SignedByNvidia(const wchar_t* path) { return sl::security::verifyEmbeddedSignature(path); }  // for vkfg.cpp
 namespace {
 
 constexpr const char* kProjectId = "3c9b7e41-8a2d-4f60-b5e8-1d7a6c2f9e03";
@@ -1507,6 +1508,15 @@ void Feature(sl::Feature f, T*& fn, const char* name) {
     if (!fn) Log("frame generation: %s not available", name);
 }
 
+// For vkfg.cpp: never unload this add-on (Streamline keeps pointers into it) and log crashes.
+void PinAndLogCrashesImpl() {
+    HMODULE self = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                       reinterpret_cast<LPCWSTR>(&PinAndLogCrashesImpl), &self);
+    if (!g_veh) g_veh = AddVectoredExceptionHandler(1, &OnException);
+    g_diag = true;
+}
+
 bool InitStreamline(ID3D12Device* device, std::string& error) {
     // Streamline keeps pointers into this add-on (its log callback, the Present hooks): never unload it.
     HMODULE self = nullptr;
@@ -1644,12 +1654,18 @@ bool g_factoryHooked = false;
 void OnInitDevice(device* dev) {
     if (dev->get_api() == device_api::vulkan) {
         static bool logged = false;
-        if (!logged) logged = true, Log("frame generation: the game is on Vulkan: set Graphics API to DirectX 12 and restart");
+        if (!logged) logged = true, Log("frame generation: the game is on Vulkan: the DirectX 12 path stays off");
         std::lock_guard<std::recursive_mutex> lock(g_mutex);
-        if (!g_ready) g_status = "the game is on Vulkan: set Graphics API to DirectX 12 (Graphics > Advanced) and restart";
+        if (!g_ready) g_status = "off: the game is on Vulkan (see the Vulkan line)";
         return;
     }
     if (dev->get_api() != device_api::d3d12) return;
+    // On Vulkan the driver presents through a D3D12 device and DXGI swapchain of its own: not the game's.
+    if (VkProbeOn()) {
+        static bool logged = false;
+        if (!logged) logged = true, Log("frame generation: a D3D12 device while the game is on Vulkan (the driver's): ignored");
+        return;
+    }
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     if (g_factoryHooked || !g_set.enabled) return;
     std::string err;
@@ -1778,6 +1794,63 @@ void HelpMarker(const char* text) {
 
 }  // namespace
 
+void PinAndLogCrashes() { PinAndLogCrashesImpl(); }
+
+// ---------------------------------------------------------------- shared with vkfg.cpp (the game on Vulkan)
+
+int FgMode() { return g_set.mode; }
+int FgReflex() { return g_set.reflex; }
+bool FgHudless() { return g_set.hudless; }
+const char* FgModeName(int mode) { return mode >= kOff && mode < kModeCount ? kModeNames[mode] : "?"; }
+const char* FgReflexName(int r) { return kReflexNames[r == 1 ? 1 : 0]; }
+
+// A camera block the game bound (vkprobe.cpp's descriptor-set hook), for the jitter match.
+void CameraSeen(const float* d) {
+    Camera cam;
+    memcpy(cam.d, d, kCameraBytes);
+    cam.present = g_presents;
+    ++g_cameraReads;
+    std::lock_guard<std::mutex> lock(g_camMutex);
+    if (!g_cameras.empty() && memcmp(g_cameras.back().d, cam.d, kCameraBytes) == 0) return;
+    g_cameras.push_back(cam);
+    if (g_cameras.size() > 16) g_cameras.erase(g_cameras.begin());
+    if (!g_cameraLogged) {
+        g_cameraLogged = true;
+        Log("vkfg: camera block seen: position %.2f %.2f %.2f, projection %.4f %.4f, jitter %.6f %.6f", cam.d[kPos], cam.d[kPos + 1],
+            cam.d[kPos + 2], cam.d[kProj], cam.d[kProj + 5], cam.d[kProj + 8], cam.d[kProj + 9]);
+    }
+}
+
+// Streamline's constants for a DLSS call (its jitter picks the camera); false with <why> when there is none.
+bool ConstantsForDlss(float jx, float jy, uint32_t rw, uint32_t rh, bool reset, sl::Constants& c, const char** why) {
+    Camera cam;
+    if (!FindCamera(jx, jy, rw, rh, &cam)) {
+        static int logged = 0;
+        if (logged++ < 3) {
+            std::string js;
+            {
+                std::lock_guard<std::mutex> lock(g_camMutex);
+                for (const Camera& k : g_cameras) js += Format(" %.6f,%.6f", k.d[kProj + 8], k.d[kProj + 9]);
+            }
+            Log("vkfg: no camera for DLSS jitter %.4f,%.4f px (clip %.6f,%.6f); cameras held:%s", jx, jy, -2 * jx / rw, 2 * jy / rh,
+                js.empty() ? " none" : js.c_str());
+        }
+        *why = "no camera for this jitter";
+        return false;
+    }
+    if (!BuildConstants(cam, jx, jy, rw, rh, reset, c)) {
+        *why = "camera matrices";
+        return false;
+    }
+    return true;
+}
+
+// Once per Present: whether frame generation should run (the same pause and resume rule as on D3D12).
+bool FgInputsSteady(bool has) {
+    ++g_presents;
+    return InputsSteady(has);
+}
+
 void FrameGenOnDlss(command_list* cl, ID3D12Resource* depth, ID3D12Resource* motion, uint32_t rw, uint32_t rh, float jx, float jy,
                     bool reset) {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
@@ -1808,6 +1881,8 @@ void FrameGenOnDlss(command_list* cl, ID3D12Resource* depth, ID3D12Resource* mot
     g_pending[cl->get_native()] = p;
 }
 
+bool IsCameraBlock(const float* d) { return CameraLayout(d); }
+
 void RegisterFrameGen() {
     reshade::get_config_value(nullptr, RD_PRODUCT, "FrameGenMode", g_set.mode);
     if (g_set.mode < kOff || g_set.mode >= kModeCount) g_set.mode = kOff;
@@ -1817,6 +1892,10 @@ void RegisterFrameGen() {
     reshade::get_config_value(nullptr, RD_PRODUCT, "ReflexMode", g_set.reflex);
     if (g_set.reflex < 0 || g_set.reflex > 1) g_set.reflex = 0;
     g_set.enabled = g_set.mode != kOff;
+    if (VkProbeOn()) {  // the game is on Vulkan: vkfg.cpp does frame generation, the DirectX 12 path stays off
+        g_status = "off: the game is on Vulkan (see the Vulkan line)";
+        return;
+    }
     if (g_set.enabled) {
         Log("frame generation: DLSS %s", kModeNames[g_set.mode]);
         HoldWindow();
@@ -1861,6 +1940,11 @@ void UnregisterFrameGen() {
 std::string FrameGenHeadline(bool* warn) {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     *warn = false;
+    if (VkProbeOn()) {  // the game on Vulkan: vkfg.cpp
+        const std::string s = VkFgStatus();
+        *warn = s.find("not running") != std::string::npos;
+        return s;
+    }
     if (!g_set.enabled) return g_set.mode != kOff ? ((*warn = true), "Frame generation: restart the game to start it") : "Frame generation off";
     if (!g_ready) return (*warn = true), "Frame generation not running: " + g_status;
     if (!g_upgraded) return (*warn = true), "Frame generation not running: the game's swapchain wasn't handed over";
@@ -1914,6 +1998,10 @@ void DrawFrameGenSettings() {
 }
 
 void DrawFrameGenStatus() {
+    if (VkProbeOn()) {
+        ImGui::TextWrapped("%s", VkFgStatus().c_str());
+        return;
+    }
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     if (!g_ready) {
         ImGui::TextDisabled("Streamline: %s", g_status.c_str());

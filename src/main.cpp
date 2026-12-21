@@ -105,6 +105,10 @@ void DrawOverlay(effect_runtime*) {
     if (warn) ImGui::TextColored(ImVec4(1.0f, 0.7f, 0.3f, 1.0f), "%s", fg.c_str());
     else ImGui::TextUnformatted(fg.c_str());
     ImGui::TextUnformatted(rd::NgxHeadline().c_str());
+    if (rd::VkCaptureOn()) {
+        ImGui::TextColored(ImVec4(0.6f, 0.8f, 1.0f, 1.0f), "%s", rd::VkProbeStatus().c_str());
+        if (ImGui::Button("Capture a frame (Vulkan probe)")) rd::VkProbeArm();
+    }
     ImGui::Spacing();
     rd::DrawFrameGenSettings();
     ImGui::Spacing();
@@ -158,6 +162,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
             if (!reshade::register_addon(module)) return FALSE;
             g_loadTick = GetTickCount64();
             OpenLog();
+            rd::RegisterVkProbe();  // needs MinHook: initialised here, InstallNgxHooks tolerates it
             rd::InstallNgxHooks();
             descriptor_tracking::register_events();
             reshade::register_event<reshade::addon_event::init_resource>(&OnInitResource);
@@ -169,6 +174,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
             break;
         case DLL_PROCESS_DETACH:
             rd::UnregisterFrameGen();
+            rd::UnregisterVkProbe();
             rd::RemoveNgxHooks();
             descriptor_tracking::unregister_events();
             reshade::unregister_addon(module);
