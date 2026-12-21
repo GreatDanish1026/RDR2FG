@@ -2,12 +2,14 @@
 # MSVC is required: ReShade is built with it, and MinGW returns API structs differently.
 # Usage: .\build.ps1 [-Install] [-Package] [-GameBin <folder of RDR2.exe>]
 #   -Package  makes bin\release\RDR2FG-<version>.zip (add-on, window-hold DLL, Streamline runtime).
-#   -Install  copies the add-on next to RDR2.exe (game closed). When the folder has no ReShade yet,
-#             also installs ReShade 6.9.0 with add-on support as dxgi.dll (copied from -ReShadeDll)
+#   -Install  copies the add-on next to RDR2.exe (game closed). With -InstallReShade and no dxgi.dll in
+#             the folder, also installs ReShade with add-on support as dxgi.dll (copied from -ReShadeDll);
+#             never by itself, since ReShade may be installed as a Vulkan layer instead
 #             and a starter ReShade.ini.
 param(
     [switch]$Install,
     [switch]$Package,
+    [switch]$InstallReShade,
     [string]$GameBin = "E:\SteamLibrary\steamapps\common\Red Dead Redemption 2",
     [string]$ReShadeDll = "E:\SteamLibrary\steamapps\common\Devil May Cry 5\dxgi.dll"
 )
@@ -78,7 +80,7 @@ if ($Install) {
     Copy-Item "$root\third_party\streamline\license.txt" "$GameBin\streamline\streamline.license.txt" -Force
     Copy-Item "$root\third_party\streamline\licenses\reflex.license.txt" "$GameBin\streamline" -Force
     Write-Host "Installed Streamline to $GameBin\streamline"
-    if (-not (Test-Path "$GameBin\dxgi.dll")) {
+    if ($InstallReShade -and -not (Test-Path "$GameBin\dxgi.dll")) {
         if (-not (Test-Path $ReShadeDll)) { throw "ReShade not found at $ReShadeDll (pass -ReShadeDll)" }
         Copy-Item $ReShadeDll "$GameBin\dxgi.dll"
         Write-Host "Installed ReShade $((Get-Item $ReShadeDll).VersionInfo.FileVersion) as dxgi.dll"
