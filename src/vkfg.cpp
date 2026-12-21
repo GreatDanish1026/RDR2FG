@@ -92,7 +92,10 @@ std::map<std::string, uint32_t> g_tagWhy;  // why a DLSS call gave no inputs (co
 int g_appliedMode = -1, g_appliedReflex = -1;
 uint32_t g_maxFrames = 1;
 bool g_dynamicSupported = false, g_capsKnown = false, g_fgOn = false;
-std::map<VkImage, VkImageView> g_depthViews;  // depth-only views of the game's depth images
+std::map<VkImage, VkImageView> g_depthViews;
+Tagged g_hudFrames;                        // frames given a HUD-less frame
+uint64_t g_hudTagged = 0;
+std::map<std::string, uint32_t> g_hudWhy;  // depth-only views of the game's depth images
 
 // ---------------------------------------------------------------- helpers
 
@@ -782,6 +785,8 @@ VKAPI_ATTR VkResult VKAPI_CALL W_Present(VkQueue queue, const VkPresentInfoKHR* 
             if (g_tagged > 0 && g_presents % 6000 == 0) {
                 std::string why;
                 for (const auto& [w, n] : g_tagWhy) why += rd::Format("; %s %u", w.c_str(), n);
+                why += rd::Format("; HUD-less frames %llu", static_cast<unsigned long long>(g_hudTagged));
+                for (const auto& [w, n] : g_hudWhy) why += rd::Format("; HUD-less: %s %u", w.c_str(), n);
                 rd::Log("vkfg: %llu presents, %llu sets of inputs%s", static_cast<unsigned long long>(g_presents),
                         static_cast<unsigned long long>(g_tagged), why.c_str());
             }
@@ -828,6 +833,45 @@ VKAPI_ATTR VkResult VKAPI_CALL W_Present(VkQueue queue, const VkPresentInfoKHR* 
 namespace rd {
 
 bool VkFgWantsCamera() { return g_ready && g_bbWidth && FgMode() != 0; }
+bool VkFgWantsHudless() { return g_ready && g_bbWidth && FgMode() != 0 && FgHudless() && g_tagged > 0; }
+
+// Steady HUD: the back buffer right after the game drew the finished scene into it, before the HUD
+// (vkprobe.cpp finds that point). Streamline copies it there (eOnlyValidNow), for the frame the
+// last DLSS inputs went to.
+void VkFgOnHudless(reshade::api::command_list* cl, uint64_t viewHandle) {
+    reshade::api::device* dev = cl->get_device();
+    const reshade::api::resource res = dev->get_resource_from_view(reshade::api::resource_view{viewHandle});
+    if (!res.handle) return;
+    const reshade::api::resource_desc d = dev->get_resource_desc(res);
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    if (!g_ready || !g_bbWidth || !FgHudless() || g_inputs.last == UINT32_MAX) return;
+    if (d.texture.width != g_bbWidth || d.texture.height != g_bbHeight) {
+        static int logged = 0;
+        if (logged++ < 3) Log("vkfg: the scene draw went to a %ux%u target, not the %ux%u back buffer: no HUD-less frame", d.texture.width,
+                              d.texture.height, g_bbWidth, g_bbHeight);
+        return;
+    }
+    uint32_t frame = g_inputs.last;
+    if (frame != g_frame && frame != g_frame + 1) return void(++g_hudWhy["inputs' frame already presented"]);
+    if (g_hudFrames.Has(frame)) return void(++g_hudWhy["second scene draw in a frame"]);
+    sl::FrameToken* token = g_token;
+    if (frame != g_frame && (g_sl.getNewFrameToken(token, &frame) != sl::Result::eOk || !token)) return void(++g_hudWhy["no frame token"]);
+    sl::Resource hud(sl::ResourceType::eTex2d, reinterpret_cast<void*>(res.handle), nullptr, reinterpret_cast<void*>(viewHandle),
+                     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    hud.width = g_bbWidth, hud.height = g_bbHeight, hud.nativeFormat = g_bbFormat;
+    hud.mipLevels = 1, hud.arrayLayers = 1, hud.flags = 0;
+    hud.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    const sl::Extent extent{0, 0, g_bbWidth, g_bbHeight};
+    const sl::ResourceTag tag(&hud, sl::kBufferTypeHUDLessColor, sl::ResourceLifecycle::eOnlyValidNow, &extent);
+    const sl::Result r = g_sl.setTagForFrame(*token, sl::ViewportHandle(0), &tag, 1, reinterpret_cast<sl::CommandBuffer*>(cl->get_native()));
+    if (r != sl::Result::eOk) {
+        static int logged = 0;
+        if (logged++ < 10) Log("vkfg: slSetTagForFrame(HUD-less) failed: %d", static_cast<int>(r));
+        return void(++g_hudWhy["slSetTagForFrame failed"]);
+    }
+    g_hudFrames.Set(frame);
+    if (++g_hudTagged == 1) Log("vkfg: first HUD-less frame tagged (back buffer image %p, frame %u)", reinterpret_cast<void*>(res.handle), frame);
+}
 
 // The NGX Vulkan resource the game passes (NVSDK_NGX_Resource_VK).
 struct NgxResVk {

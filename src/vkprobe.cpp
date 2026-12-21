@@ -24,6 +24,7 @@
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "common.hpp"
@@ -148,6 +149,17 @@ std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> g_buffers;  // buffe
 
 // Shaders by pipeline, and their SPIR-V (kept for dumping, up to 256 MB).
 std::mutex g_pipeMutex;
+
+// Steady HUD (frame generation): vs1892a7f5 ps6d475d0b draws the finished scene into the back buffer,
+// then the HUD goes on top in a later render pass (docs/FINDINGS.md section 13). The back buffer is
+// handed over (copied by Streamline) when the next render pass on that command buffer begins.
+constexpr uint32_t kScenePs = 0x6d475d0b;
+std::unordered_set<uint64_t> g_scenePipes;  // g_pipeMutex
+thread_local uint64_t t_sceneCmd = 0;        // command buffer with the scene pipeline bound
+thread_local uint64_t t_rtCmd = 0, t_rtView = 0;  // the render pass begun last on this thread, its first target
+std::mutex g_hudMutex;
+std::unordered_map<uint64_t, uint64_t> g_hudPending;  // command buffer -> back buffer view drawn by ps6d475d0b
+std::atomic<int> g_hudPendingCount{0};
 std::unordered_map<uint64_t, std::string> g_pipeNames;
 std::unordered_map<uint64_t, std::vector<uint32_t>> g_pipeHashes;
 std::unordered_map<uint32_t, std::pair<char, std::vector<uint8_t>>> g_spirv;
@@ -602,6 +614,9 @@ void OnInitPipeline(device* dev, pipeline_layout, uint32_t count, const pipeline
         }
     }
     g_pipeNames[pipe.handle] = names.empty() ? "(no shaders)" : names;
+    for (uint32_t h : hashes)
+        if (h == kScenePs && g_scenePipes.insert(pipe.handle).second && g_scenePipes.size() <= 4)
+            rd::Log("vkfg: the game's scene-to-back-buffer pipeline %llx (%s)", static_cast<unsigned long long>(pipe.handle), names.c_str());
     g_pipeHashes[pipe.handle] = hashes;
 }
 
@@ -612,6 +627,14 @@ void OnDestroyPipeline(device* dev, pipeline pipe) {
 }
 
 void OnBindPipeline(command_list* cl, pipeline_stage stages, pipeline pipe) {
+    if ((stages & pipeline_stage::pixel_shader) != 0 && rd::VkFgWantsHudless()) {
+        bool scene;
+        {
+            std::lock_guard<std::mutex> lock(g_pipeMutex);
+            scene = g_scenePipes.count(pipe.handle) != 0;
+        }
+        t_sceneCmd = scene ? cl->get_native() : 0;
+    }
     if (g_capture.load(std::memory_order_relaxed) != 2) return;
     std::string name = "?";
     {
@@ -648,6 +671,16 @@ std::string ResDesc(device* dev, resource r) {
 
 bool OnBeginRenderPass(command_list* cl, uint32_t count, const render_pass_render_target_desc* rts, const render_pass_depth_stencil_desc* ds,
                        render_pass_flags) {
+    if (g_hudPendingCount.load(std::memory_order_relaxed) > 0) {
+        uint64_t view = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_hudMutex);
+            auto it = g_hudPending.find(cl->get_native());
+            if (it != g_hudPending.end()) view = it->second, g_hudPending.erase(it), --g_hudPendingCount;
+        }
+        if (view) rd::VkFgOnHudless(cl, view);  // outside a render pass here: the previous one has ended
+    }
+    t_rtCmd = cl->get_native(), t_rtView = count ? rts[0].view.handle : 0;
     if (g_capture.load(std::memory_order_relaxed) != 2) return false;
     device* dev = cl->get_device();
     std::string s;
@@ -671,7 +704,25 @@ void OnBindTargets(command_list* cl, uint32_t count, const resource_view* rtvs, 
     Cap("cmd %llx render targets:%s", static_cast<unsigned long long>(cl->get_native()), s.c_str());
 }
 
+// A reused command buffer: a scene draw never followed by a render pass doesn't carry over.
+void OnResetCmd(command_list* cl) {
+    if (g_hudPendingCount.load(std::memory_order_relaxed) == 0) return;
+    std::lock_guard<std::mutex> lock(g_hudMutex);
+    if (g_hudPending.erase(cl->get_native())) {
+        --g_hudPendingCount;
+        static int logged = 0;
+        if (logged++ < 3) rd::Log("vkfg: the scene draw's command buffer ended without another render pass: no HUD-less frame");
+    }
+}
+
 bool OnDraw(command_list* cl, uint32_t v, uint32_t i, uint32_t, uint32_t) {
+    if (t_sceneCmd && t_sceneCmd == cl->get_native()) {
+        t_sceneCmd = 0;
+        if (t_rtCmd == cl->get_native() && t_rtView) {
+            std::lock_guard<std::mutex> lock(g_hudMutex);
+            if (g_hudPending.emplace(cl->get_native(), t_rtView).second) ++g_hudPendingCount;
+        }
+    }
     Cap("cmd %llx draw %u x%u", static_cast<unsigned long long>(cl->get_native()), v, i);
     return false;
 }
@@ -856,6 +907,7 @@ void RegisterVkProbe() {
     reshade::register_event<reshade::addon_event::end_render_pass>(&OnEndRenderPass);
     reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(&OnBindTargets);
     reshade::register_event<reshade::addon_event::draw>(&OnDraw);
+    reshade::register_event<reshade::addon_event::reset_command_list>(&OnResetCmd);
     reshade::register_event<reshade::addon_event::draw_indexed>(&OnDrawIndexed);
     reshade::register_event<reshade::addon_event::dispatch>(&OnDispatch);
     reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(&OnIndirect);

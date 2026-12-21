@@ -43,6 +43,9 @@ void CameraSeen(const float* d);
 bool ConstantsForDlss(float jx, float jy, uint32_t rw, uint32_t rh, bool reset, sl::Constants& c, const char** why);
 bool FgInputsSteady(bool has);
 bool VkFgWantsCamera();
+bool VkFgWantsHudless();
+void VkFgOnHudless(reshade::api::command_list* cl, uint64_t view);
+bool FgHudless();  // the Steady HUD setting
 void VkFgOnDlss(void* cmd, const void* depth, const void* motion, uint32_t rw, uint32_t rh, float jx, float jy, bool reset);
 void PinAndLogCrashes();  // framegen.cpp
 std::string VkFgStatus();

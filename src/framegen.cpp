@@ -1800,6 +1800,7 @@ void PinAndLogCrashes() { PinAndLogCrashesImpl(); }
 
 int FgMode() { return g_set.mode; }
 int FgReflex() { return g_set.reflex; }
+bool FgHudless() { return g_set.hudless; }
 const char* FgModeName(int mode) { return mode >= kOff && mode < kModeCount ? kModeNames[mode] : "?"; }
 const char* FgReflexName(int r) { return kReflexNames[r == 1 ? 1 : 0]; }
 
