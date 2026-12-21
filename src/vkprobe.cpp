@@ -679,6 +679,30 @@ void OnPushConstants(command_list* cl, shader_stage stages, pipeline_layout, uin
         static_cast<uint32_t>(stages), first, count, s.c_str());
 }
 
+// Push descriptors (VK_KHR_push_descriptor): uniform and storage buffers handed to a draw directly.
+void OnPushDescriptors(command_list* cl, shader_stage stages, pipeline_layout layout, uint32_t param, const descriptor_table_update& u) {
+    if (g_capture.load(std::memory_order_relaxed) != 2) return;
+    const bool cbv = u.type == descriptor_type::constant_buffer;
+    if (!cbv && u.type != descriptor_type::shader_storage_buffer && u.type != descriptor_type::buffer_shader_resource_view) {
+        Cap("cmd %llx push descriptors stages 0x%x param %u binding %u: %u of type %u", static_cast<unsigned long long>(cl->get_native()),
+            static_cast<uint32_t>(stages), param, u.binding, u.count, static_cast<uint32_t>(u.type));
+        return;
+    }
+    const buffer_range* r = static_cast<const buffer_range*>(u.descriptors);
+    for (uint32_t i = 0; i < u.count && r; ++i) {
+        std::string cam;
+        const uint8_t* m = cbv ? Mapped(r[i].buffer.handle, r[i].offset, 512) : nullptr;
+        if (m && rd::IsCameraBlock(reinterpret_cast<const float*>(m))) {
+            const float* f = reinterpret_cast<const float*>(m);
+            cam = rd::Format(" CAMERA (jitter %.6f %.6f, position %.2f %.2f %.2f)", f[40], f[41], f[64], f[65], f[66]);
+        }
+        Cap("cmd %llx push %s stages 0x%x layout %llx param %u binding %u: buffer %llx offset %llu size %llu%s%s",
+            static_cast<unsigned long long>(cl->get_native()), cbv ? "uniform buffer" : "storage buffer", static_cast<uint32_t>(stages),
+            static_cast<unsigned long long>(layout.handle), param, u.binding + i, static_cast<unsigned long long>(r[i].buffer.handle),
+            static_cast<unsigned long long>(r[i].offset), static_cast<unsigned long long>(r[i].size), m ? " (mapped)" : "", cam.c_str());
+    }
+}
+
 void OnExecute(command_queue* q, command_list* cl) {
     Cap("submit queue %llx cmd %llx", static_cast<unsigned long long>(q->get_native()), static_cast<unsigned long long>(cl->get_native()));
 }
@@ -794,6 +818,7 @@ void RegisterVkProbe() {
     reshade::register_event<reshade::addon_event::copy_texture_region>(&OnCopyTexture);
     reshade::register_event<reshade::addon_event::resolve_texture_region>(&OnResolve);
     reshade::register_event<reshade::addon_event::push_constants>(&OnPushConstants);
+    reshade::register_event<reshade::addon_event::push_descriptors>(&OnPushDescriptors);
     reshade::register_event<reshade::addon_event::execute_command_list>(&OnExecute);
     reshade::register_event<reshade::addon_event::present>(&OnPresent);
 }
