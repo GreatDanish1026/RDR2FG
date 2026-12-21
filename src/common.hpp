@@ -29,6 +29,15 @@ void VkProbeArm();  // capture the next frame
 std::string VkProbeStatus();
 void VkProbeDlss(void* cmd, const std::string& summary);  // the game's DLSS call on Vulkan
 
+// vkfg.cpp (Streamline on Vulkan)
+bool SignedByNvidia(const wchar_t* path);  // framegen.cpp (sl_security.h defines non-inline functions)
+void VkFgRegister();
+std::string VkFgStatus();
+void VkFgOnInstance(void* instance, void* ret);
+const void* VkFgBeforeCreateDevice(void* phys, const void* createInfo);
+void VkFgAfterCreateDevice(void* device, int result);
+void* VkFgWrap(const char* name, void* fn, void* ret);
+
 // ngx.cpp
 void InstallNgxHooks();  // add-on load: watches for _nvngx.dll (the driver's NGX)
 void RemoveNgxHooks();

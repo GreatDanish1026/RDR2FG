@@ -58,6 +58,7 @@
 using namespace reshade::api;
 
 namespace rd {
+bool SignedByNvidia(const wchar_t* path) { return sl::security::verifyEmbeddedSignature(path); }  // for vkfg.cpp
 namespace {
 
 constexpr const char* kProjectId = "3c9b7e41-8a2d-4f60-b5e8-1d7a6c2f9e03";

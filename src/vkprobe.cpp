@@ -9,6 +9,7 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <intrin.h>
 #include <shlobj.h>
 
 #include <MinHook.h>
@@ -229,7 +230,15 @@ VkResult __stdcall D_CreateDevice(void* phys, const VkDevInfo* ci, const void* a
             rd::Log("vk: queue families:%s", s.c_str());
         }
     }
-    const VkResult r = o_CreateDevice(phys, ci, alloc, out);
+    const VkDevInfo* use = o.first ? static_cast<const VkDevInfo*>(rd::VkFgBeforeCreateDevice(phys, ci)) : ci;
+    VkResult r = o_CreateDevice(phys, use, alloc, out);
+    if (use != ci && r != 0) {
+        rd::Log("vk: vkCreateDevice with Streamline's additions -> %d; trying again without them", r);
+        rd::VkFgAfterCreateDevice(nullptr, r);
+        r = o_CreateDevice(phys, ci, alloc, out);
+    } else if (use != ci) {
+        rd::VkFgAfterCreateDevice(out ? *out : nullptr, r);
+    }
     if (o.first) rd::Log("vk: vkCreateDevice -> %d, device %p", r, out ? *out : nullptr);
     return r;
 }
@@ -420,8 +429,15 @@ void* LateHook(const char* name, void* fn) {
     return fn;
 }
 
-void* __stdcall D_GetDeviceProcAddr(void* dev, const char* name) { return LateHook(name, o_GetDeviceProcAddr(dev, name)); }
-void* __stdcall D_GetInstanceProcAddr(void* inst, const char* name) { return LateHook(name, o_GetInstanceProcAddr(inst, name)); }
+void* __stdcall D_GetDeviceProcAddr(void* dev, const char* name) {
+    void* ret = _ReturnAddress();
+    return rd::VkFgWrap(name, LateHook(name, o_GetDeviceProcAddr(dev, name)), ret);
+}
+void* __stdcall D_GetInstanceProcAddr(void* inst, const char* name) {
+    void* ret = _ReturnAddress();
+    rd::VkFgOnInstance(inst, ret);
+    return rd::VkFgWrap(name, LateHook(name, o_GetInstanceProcAddr(inst, name)), ret);
+}
 
 void HookDevice(device* dev) {
     if (g_deviceHooked.exchange(true)) return;
@@ -793,6 +809,7 @@ void RegisterVkProbe() {
     g_vkGame = GameOnVulkan();
     if (!g_vkGame) return;
     Log("vk: the game's settings say Vulkan: Vulkan probe on (F10 captures a frame)");
+    VkFgRegister();
     MH_Initialize();  // InstallNgxHooks, next, accepts MinHook already initialised
     if (HMODULE vk = GetModuleHandleW(L"vulkan-1.dll")) {
         HookLoader(vk);

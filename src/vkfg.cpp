@@ -1,0 +1,675 @@
+// DLSS Frame Generation on Vulkan (vulkan branch): NVIDIA Streamline 2.14 with manual hooking.
+//
+// Streamline must be started before the game creates its Vulkan device, and the device needs the
+// extensions, features and queues Streamline asks for (slGetFeatureRequirements). vkprobe.cpp's hooks
+// call in here: the first vkGetInstanceProcAddr call from RDR2.exe (the instance exists, the device
+// doesn't yet) starts Streamline; the game's vkCreateDevice gets Streamline's additions, and then
+// slSetVulkanInfo. The swapchain functions Streamline intercepts (sl_hooks.h) are handed to the game
+// as wrappers that call Streamline's proxies, and the game's vkQueuePresentKHR is where each frame's
+// markers and frame token are set.
+//
+// Stage 1 (vkfg1): all of that, with frame generation left off: the game must run through
+// Streamline's present path. Stage 2 tags the inputs and turns frame generation on.
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <intrin.h>
+
+#define VK_USE_PLATFORM_WIN32_KHR
+#include <vulkan/vulkan.h>
+
+#include <reshade.hpp>
+
+#include <sl.h>
+#include <sl_consts.h>
+#include <sl_dlss_g.h>
+#include <sl_helpers_vk.h>
+#include <sl_pcl.h>
+#include <sl_reflex.h>
+
+#include <atomic>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "common.hpp"
+#include "version.h"
+
+namespace {
+
+constexpr const char* kProjectId = "3c9b7e41-8a2d-4f60-b5e8-1d7a6c2f9e03";
+
+struct SlApi {
+    HMODULE mod = nullptr;
+    PFun_slInit* init = nullptr;
+    PFun_slShutdown* shutdown = nullptr;
+    PFun_slGetFeatureRequirements* requirements = nullptr;
+    PFun_slSetVulkanInfo* setVulkanInfo = nullptr;
+    PFun_slIsFeatureSupported* isFeatureSupported = nullptr;
+    PFun_slGetFeatureFunction* getFeatureFunction = nullptr;
+    PFun_slGetNewFrameToken* getNewFrameToken = nullptr;
+    PFun_slDLSSGSetOptions* dlssgSetOptions = nullptr;
+    PFun_slDLSSGGetState* dlssgGetState = nullptr;
+    PFun_slReflexSetOptions* reflexSetOptions = nullptr;
+    PFun_slReflexGetState* reflexGetState = nullptr;
+    PFun_slReflexSleep* reflexSleep = nullptr;
+    PFun_slPCLSetMarker* pclSetMarker = nullptr;
+    PFN_vkGetDeviceProcAddr gdpa = nullptr;    // Streamline's proxies
+    PFN_vkGetInstanceProcAddr gipa = nullptr;
+} g_sl;
+
+std::recursive_mutex g_mutex;
+int g_mode = 1;                  // ReShade.ini FrameGenMode (0 off)
+bool g_slTried = false, g_slInited = false, g_ready = false;
+std::string g_status = "waiting for the game's Vulkan instance";
+
+VkInstance g_inst = VK_NULL_HANDLE;
+VkPhysicalDevice g_phys = VK_NULL_HANDLE;
+VkDevice g_device = VK_NULL_HANDLE;
+sl::VulkanInfo g_vkInfo{};
+bool g_deviceModified = false;
+
+std::set<VkSwapchainKHR> g_swapchains;  // created through Streamline
+sl::FrameToken* g_token = nullptr;
+uint32_t g_frame = 0;
+uint64_t g_presents = 0;
+sl::DLSSGState g_state{};
+
+// ---------------------------------------------------------------- helpers
+
+HMODULE ModuleOf(const void* p) {
+    HMODULE m = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<LPCWSTR>(p), &m);
+    return m;
+}
+bool FromExe(const void* ret) { return ModuleOf(ret) == GetModuleHandleW(nullptr); }
+
+void OnSlLog(sl::LogType type, const char* msg) {
+    if (type == sl::LogType::eInfo || !msg) return;
+    static std::mutex m;
+    static std::map<std::string, uint32_t> seen;
+    std::string key(msg);
+    const size_t s = key.find(']', key.find("[tid"));
+    key = s == std::string::npos ? key : key.substr(s + 1);
+    std::string k;
+    for (char c : key) if (c < '0' || c > '9') k += c;
+    uint32_t n;
+    {
+        std::lock_guard<std::mutex> lock(m);
+        n = ++seen[k];
+    }
+    if (n > 3 && n % 500 != 0) return;
+    std::string line(msg);
+    while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+    rd::Log("vkfg streamline %s: %s%s", type == sl::LogType::eError ? "error" : "warning", line.c_str(),
+            n > 3 ? rd::Format(" (x%u)", n).c_str() : "");
+}
+
+template <typename T>
+bool Proc(T*& out, const char* name) {
+    out = reinterpret_cast<T*>(GetProcAddress(g_sl.mod, name));
+    return out != nullptr;
+}
+
+template <typename T>
+void Feature(sl::Feature f, T*& out, const char* name) {
+    void* fn = nullptr;
+    if (g_sl.getFeatureFunction(f, name, fn) == sl::Result::eOk) out = reinterpret_cast<T*>(fn);
+    else rd::Log("vkfg: %s not available", name);
+}
+
+// ---------------------------------------------------------------- Streamline start (before the device)
+
+bool StartStreamline(std::string& error) {
+    const std::wstring dir = rd::ExeDir() + L"streamline\\";
+    const std::wstring interposer = dir + L"sl.interposer.dll";
+    if (GetFileAttributesW(interposer.c_str()) == INVALID_FILE_ATTRIBUTES) return error = "streamline\\sl.interposer.dll missing", false;
+    if (!rd::SignedByNvidia(interposer.c_str())) return error = "sl.interposer.dll isn't signed by NVIDIA", false;
+    {  // Streamline starts NGX with streamline\ as its feature path: the game's DLSS has to be there too
+        const std::wstring game = rd::ExeDir() + L"nvngx_dlss.dll", ours = dir + L"nvngx_dlss.dll";
+        WIN32_FILE_ATTRIBUTE_DATA a = {}, b = {};
+        if (GetFileAttributesExW(game.c_str(), GetFileExInfoStandard, &a) &&
+            (!GetFileAttributesExW(ours.c_str(), GetFileExInfoStandard, &b) || a.nFileSizeLow != b.nFileSizeLow ||
+             a.nFileSizeHigh != b.nFileSizeHigh || CompareFileTime(&a.ftLastWriteTime, &b.ftLastWriteTime) != 0))
+            rd::Log("vkfg: %s the game's nvngx_dlss.dll into streamline\\", CopyFileW(game.c_str(), ours.c_str(), FALSE) ? "copied" : "couldn't copy");
+    }
+    g_sl.mod = LoadLibraryW(interposer.c_str());
+    if (!g_sl.mod || !Proc(g_sl.init, "slInit") || !Proc(g_sl.shutdown, "slShutdown") ||
+        !Proc(g_sl.requirements, "slGetFeatureRequirements") || !Proc(g_sl.setVulkanInfo, "slSetVulkanInfo") ||
+        !Proc(g_sl.isFeatureSupported, "slIsFeatureSupported") || !Proc(g_sl.getFeatureFunction, "slGetFeatureFunction") ||
+        !Proc(g_sl.getNewFrameToken, "slGetNewFrameToken"))
+        return error = "sl.interposer.dll couldn't be loaded", false;
+    g_sl.gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(GetProcAddress(g_sl.mod, "vkGetDeviceProcAddr"));
+    g_sl.gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(g_sl.mod, "vkGetInstanceProcAddr"));
+    if (!g_sl.gdpa || !g_sl.gipa) return error = "sl.interposer.dll has no Vulkan proxies", false;
+
+    static std::wstring pathStore;
+    pathStore = dir;
+    static const wchar_t* paths[] = {pathStore.c_str()};
+    sl::Preferences pref{};
+    pref.pathsToPlugins = paths;
+    pref.numPathsToPlugins = 1;
+    pref.pathToLogsAndData = pathStore.c_str();
+    pref.logLevel = sl::LogLevel::eDefault;
+    pref.logMessageCallback = &OnSlLog;
+    pref.flags = sl::PreferenceFlags::eDisableCLStateTracking | sl::PreferenceFlags::eUseManualHooking |
+                 sl::PreferenceFlags::eUseFrameBasedResourceTagging;
+    static const sl::Feature features[] = {sl::kFeatureDLSS_G, sl::kFeatureReflex, sl::kFeaturePCL};
+    pref.featuresToLoad = features;
+    pref.numFeaturesToLoad = 3;
+    pref.engine = sl::EngineType::eCustom;
+    pref.engineVersion = "RAGE";
+    pref.projectId = kProjectId;
+    pref.renderAPI = sl::RenderAPI::eVulkan;
+    rd::Log("vkfg: slInit (Vulkan)");
+    const sl::Result r = g_sl.init(pref, sl::kSDKVersion);
+    if (r != sl::Result::eOk) return error = "slInit failed (" + std::to_string(static_cast<int>(r)) + ")", false;
+    rd::Log("vkfg: Streamline started, before the game's Vulkan device");
+    return true;
+}
+
+// ---------------------------------------------------------------- the game's device
+
+// Device creation info with Streamline's additions; kept alive until vkCreateDevice returns.
+struct DeviceAdditions {
+    std::vector<const char*> exts;
+    std::vector<std::string> extStore;
+    std::vector<VkDeviceQueueCreateInfo> queues;
+    std::vector<std::vector<float>> priorities;
+    VkPhysicalDeviceTimelineSemaphoreFeatures timeline{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES};
+    VkPhysicalDeviceBufferDeviceAddressFeatures bda{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES};
+    VkPhysicalDeviceSynchronization2Features sync2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES};
+    VkPhysicalDeviceDynamicRenderingFeatures dynRendering{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES};
+    VkPhysicalDeviceMaintenance4Features maint4{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES};
+    VkPhysicalDeviceShaderFloat16Int8Features f16i8{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
+    VkPhysicalDeviceHostQueryResetFeatures queryReset{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES};
+    VkPhysicalDeviceDescriptorIndexingFeatures indexing{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES};
+    VkPhysicalDeviceOpticalFlowFeaturesNV opticalFlow{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPTICAL_FLOW_FEATURES_NV};
+    VkDeviceCreateInfo info{};
+} g_add;
+
+bool HasExt(const std::vector<const char*>& exts, const char* e) {
+    for (const char* x : exts)
+        if (x && strcmp(x, e) == 0) return true;
+    return false;
+}
+void AddExt(const char* e) {
+    if (HasExt(g_add.exts, e)) return;
+    g_add.extStore.emplace_back(e);
+    g_add.exts.push_back(nullptr);  // pointers fixed up once all are added (the vector may move)
+}
+
+// A feature struct already in the game's chain, or null.
+VkBaseOutStructure* FindInChain(const void* chain, VkStructureType type) {
+    for (auto* b = static_cast<VkBaseOutStructure*>(const_cast<void*>(chain)); b; b = b->pNext)
+        if (b->sType == type) return b;
+    return nullptr;
+}
+
+// Turns a feature on: in the game's own struct when it has one, else in ours (chained).
+template <typename S>
+S* FeatureStruct(const void* chain, S& ours, VkStructureType type, const char* ext, std::vector<VkBaseOutStructure*>& added) {
+    if (auto* b = FindInChain(chain, type)) return reinterpret_cast<S*>(b);
+    for (auto* a : added)
+        if (a == reinterpret_cast<VkBaseOutStructure*>(&ours)) return &ours;
+    added.push_back(reinterpret_cast<VkBaseOutStructure*>(&ours));
+    if (ext) AddExt(ext);
+    return &ours;
+}
+
+bool EnableFeature(const char* name, const void* chain, const std::vector<const char*>& gameExts, std::vector<VkBaseOutStructure*>& added) {
+    auto is = [&](const char* n) { return strcmp(name, n) == 0; };
+    if (is("timelineSemaphore"))
+        return FeatureStruct(chain, g_add.timeline, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES, "VK_KHR_timeline_semaphore", added)
+                   ->timelineSemaphore = VK_TRUE;
+    if (is("bufferDeviceAddress")) {
+        if (auto* e = FindInChain(chain, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_EXT))
+            return reinterpret_cast<VkPhysicalDeviceBufferDeviceAddressFeaturesEXT*>(e)->bufferDeviceAddress = VK_TRUE;
+        if (HasExt(gameExts, "VK_EXT_buffer_device_address")) return false;  // can't add the KHR one next to it
+        return FeatureStruct(chain, g_add.bda, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES, "VK_KHR_buffer_device_address", added)
+                   ->bufferDeviceAddress = VK_TRUE;
+    }
+    if (is("synchronization2"))
+        return FeatureStruct(chain, g_add.sync2, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES, "VK_KHR_synchronization2", added)
+                   ->synchronization2 = VK_TRUE;
+    if (is("dynamicRendering"))
+        return FeatureStruct(chain, g_add.dynRendering, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES, "VK_KHR_dynamic_rendering", added)
+                   ->dynamicRendering = VK_TRUE;
+    if (is("maintenance4"))
+        return FeatureStruct(chain, g_add.maint4, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES, "VK_KHR_maintenance4", added)
+                   ->maintenance4 = VK_TRUE;
+    if (is("shaderFloat16") || is("shaderInt8")) {
+        auto* s = FeatureStruct(chain, g_add.f16i8, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES, "VK_KHR_shader_float16_int8", added);
+        (is("shaderFloat16") ? s->shaderFloat16 : s->shaderInt8) = VK_TRUE;
+        return true;
+    }
+    if (is("hostQueryReset"))
+        return FeatureStruct(chain, g_add.queryReset, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES, "VK_EXT_host_query_reset", added)
+                   ->hostQueryReset = VK_TRUE;
+#define RD_INDEXING(field)                                                                                                          \
+    if (is(#field))                                                                                                                 \
+        return FeatureStruct(chain, g_add.indexing, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES,                   \
+                             "VK_EXT_descriptor_indexing", added)                                                                   \
+                   ->field = VK_TRUE;
+    RD_INDEXING(shaderSampledImageArrayNonUniformIndexing)
+    RD_INDEXING(shaderStorageImageArrayNonUniformIndexing)
+    RD_INDEXING(shaderStorageBufferArrayNonUniformIndexing)
+    RD_INDEXING(shaderUniformBufferArrayNonUniformIndexing)
+    RD_INDEXING(descriptorBindingPartiallyBound)
+    RD_INDEXING(descriptorBindingVariableDescriptorCount)
+    RD_INDEXING(descriptorBindingUpdateUnusedWhilePending)
+    RD_INDEXING(descriptorBindingSampledImageUpdateAfterBind)
+    RD_INDEXING(descriptorBindingStorageImageUpdateAfterBind)
+    RD_INDEXING(descriptorBindingStorageBufferUpdateAfterBind)
+    RD_INDEXING(runtimeDescriptorArray)
+#undef RD_INDEXING
+    return false;
+}
+
+std::string Join(uint32_t n, const char* const* names) {
+    std::string s;
+    for (uint32_t i = 0; i < n; ++i) s += std::string(i ? ", " : "") + (names[i] ? names[i] : "?");
+    return s.empty() ? "none" : s;
+}
+
+}  // namespace
+
+namespace rd {
+
+void VkFgRegister() {
+    reshade::get_config_value(nullptr, RD_PRODUCT, "FrameGenMode", g_mode);
+    if (g_mode == 0) g_status = "off (FrameGenMode=0)";
+}
+
+std::string VkFgStatus() {
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    return "Vulkan frame generation (stage 1, frame generation kept off): " + g_status;
+}
+
+// vkGetInstanceProcAddr called by RDR2.exe with its instance (the first one: ScriptHookRDR2 makes another later).
+void VkFgOnInstance(void* instance, void* ret) {
+    if (!instance || g_inst || !FromExe(ret)) return;
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    if (g_inst || g_device) return;
+    g_inst = static_cast<VkInstance>(instance);
+    Log("vkfg: the game's Vulkan instance %p", instance);
+}
+
+// The game's vkCreateDevice: returns the create info to use (with Streamline's additions).
+const void* VkFgBeforeCreateDevice(void* phys, const void* ciIn) {
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    if (g_device || g_deviceModified || g_mode == 0) return ciIn;
+    if (!g_slTried) {
+        g_slTried = true;
+        if (!g_inst) {
+            Log("vkfg: the game's Vulkan instance wasn't seen before its device: Streamline not started");
+            g_status = "not running: the game's Vulkan instance wasn't seen";
+            return ciIn;
+        }
+        std::string err;
+        g_slInited = StartStreamline(err);
+        g_status = g_slInited ? "Streamline started, creating the game's device" : "not running: " + err;
+        if (!g_slInited) Log("vkfg: %s", err.c_str());
+    }
+    if (!g_slInited) return ciIn;
+    const auto* ci = static_cast<const VkDeviceCreateInfo*>(ciIn);
+    g_phys = static_cast<VkPhysicalDevice>(phys);
+
+    sl::FeatureRequirements req[3]{};
+    const sl::Feature feats[3] = {sl::kFeatureDLSS_G, sl::kFeatureReflex, sl::kFeaturePCL};
+    const char* names[3] = {"DLSS-G", "Reflex", "PCL"};
+    uint32_t gfxQueues = 0, computeQueues = 0, ofQueues = 0;
+    std::vector<const char*> gameExts(ci->ppEnabledExtensionNames, ci->ppEnabledExtensionNames + ci->enabledExtensionCount);
+    g_add = DeviceAdditions{};
+    g_add.exts = gameExts;
+    std::vector<VkBaseOutStructure*> added;
+    std::string unmapped;
+    for (int i = 0; i < 3; ++i) {
+        const sl::Result r = g_sl.requirements(feats[i], req[i]);
+        if (r != sl::Result::eOk) {
+            Log("vkfg: slGetFeatureRequirements(%s) failed: %d", names[i], static_cast<int>(r));
+            continue;
+        }
+        Log("vkfg: %s needs: flags 0x%x, queues graphics %u compute %u optical flow %u; instance extensions: %s; device extensions: %s; "
+            "1.2 features: %s; 1.3 features: %s",
+            names[i], static_cast<unsigned>(req[i].flags), req[i].vkNumGraphicsQueuesRequired, req[i].vkNumComputeQueuesRequired,
+            req[i].vkNumOpticalFlowQueuesRequired, Join(req[i].vkNumInstanceExtensions, req[i].vkInstanceExtensions).c_str(),
+            Join(req[i].vkNumDeviceExtensions, req[i].vkDeviceExtensions).c_str(), Join(req[i].vkNumFeatures12, req[i].vkFeatures12).c_str(),
+            Join(req[i].vkNumFeatures13, req[i].vkFeatures13).c_str());
+        gfxQueues += req[i].vkNumGraphicsQueuesRequired;
+        computeQueues += req[i].vkNumComputeQueuesRequired;
+        ofQueues += req[i].vkNumOpticalFlowQueuesRequired;
+        for (uint32_t k = 0; k < req[i].vkNumDeviceExtensions; ++k) {
+            const char* e = req[i].vkDeviceExtensions[k];
+            if (strcmp(e, "VK_KHR_buffer_device_address") == 0 && HasExt(gameExts, "VK_EXT_buffer_device_address")) continue;
+            AddExt(e);
+        }
+        for (uint32_t k = 0; k < req[i].vkNumFeatures12; ++k)
+            if (!EnableFeature(req[i].vkFeatures12[k], ci->pNext, gameExts, added)) unmapped += std::string(" ") + req[i].vkFeatures12[k];
+        for (uint32_t k = 0; k < req[i].vkNumFeatures13; ++k)
+            if (!EnableFeature(req[i].vkFeatures13[k], ci->pNext, gameExts, added)) unmapped += std::string(" ") + req[i].vkFeatures13[k];
+    }
+    if (!unmapped.empty()) Log("vkfg: features not enabled (unmapped or not addable):%s", unmapped.c_str());
+
+    // Queues: Streamline's graphics and compute queues after the game's in the graphics family (it has 16;
+    // the game takes 1, and all 8 of the compute family), optical flow in its own family.
+    auto getFamilies = reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(
+        GetProcAddress(GetModuleHandleW(L"vulkan-1.dll"), "vkGetPhysicalDeviceQueueFamilyProperties"));
+    if (!getFamilies) return ciIn;
+    uint32_t nFam = 0;
+    getFamilies(g_phys, &nFam, nullptr);
+    std::vector<VkQueueFamilyProperties> fam(nFam);
+    getFamilies(g_phys, &nFam, fam.data());
+    uint32_t gfxFamily = UINT32_MAX, ofFamily = UINT32_MAX;
+    for (uint32_t f = 0; f < nFam; ++f) {
+        if (gfxFamily == UINT32_MAX && (fam[f].queueFlags & VK_QUEUE_GRAPHICS_BIT) && (fam[f].queueFlags & VK_QUEUE_COMPUTE_BIT)) gfxFamily = f;
+        if (ofFamily == UINT32_MAX && (fam[f].queueFlags & VK_QUEUE_OPTICAL_FLOW_BIT_NV)) ofFamily = f;
+    }
+    g_add.queues.assign(ci->pQueueCreateInfos, ci->pQueueCreateInfos + ci->queueCreateInfoCount);
+    g_add.priorities.resize(g_add.queues.size() + 1);
+    int gfxEntry = -1;
+    for (size_t q = 0; q < g_add.queues.size(); ++q)
+        if (g_add.queues[q].queueFamilyIndex == gfxFamily) gfxEntry = static_cast<int>(q);
+    uint32_t gameGfx = gfxEntry >= 0 ? g_add.queues[gfxEntry].queueCount : 0;
+    if (gfxFamily == UINT32_MAX || gameGfx + gfxQueues + computeQueues > fam[gfxFamily].queueCount) {
+        Log("vkfg: no room for Streamline's queues in the graphics family");
+        g_status = "not running: no room for Streamline's queues";
+        return ciIn;
+    }
+    if (gfxQueues + computeQueues) {
+        if (gfxEntry < 0) {
+            VkDeviceQueueCreateInfo q{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+            q.queueFamilyIndex = gfxFamily;
+            g_add.queues.push_back(q);
+            g_add.priorities.resize(g_add.queues.size() + 1);
+            gfxEntry = static_cast<int>(g_add.queues.size() - 1);
+        }
+        VkDeviceQueueCreateInfo& q = g_add.queues[gfxEntry];
+        std::vector<float>& p = g_add.priorities[gfxEntry];
+        p.assign(q.pQueuePriorities, q.pQueuePriorities + q.queueCount);
+        p.resize(gameGfx + gfxQueues + computeQueues, 1.0f);
+        q.queueCount = static_cast<uint32_t>(p.size());
+        q.pQueuePriorities = p.data();
+    }
+    g_vkInfo = sl::VulkanInfo{};
+    g_vkInfo.graphicsQueueFamily = gfxFamily, g_vkInfo.graphicsQueueIndex = gameGfx;
+    g_vkInfo.computeQueueFamily = gfxFamily, g_vkInfo.computeQueueIndex = gameGfx + gfxQueues;
+    if (ofQueues) {
+        if (ofFamily == UINT32_MAX) {
+            Log("vkfg: no optical flow queue family");
+        } else {
+            VkDeviceQueueCreateInfo q{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+            q.queueFamilyIndex = ofFamily;
+            q.queueCount = ofQueues;
+            g_add.queues.push_back(q);
+            g_add.priorities.resize(g_add.queues.size() + 1);
+            g_add.priorities[g_add.queues.size() - 1].assign(ofQueues, 1.0f);
+            g_add.queues.back().pQueuePriorities = g_add.priorities[g_add.queues.size() - 1].data();
+            g_vkInfo.opticalFlowQueueFamily = ofFamily, g_vkInfo.opticalFlowQueueIndex = 0, g_vkInfo.useNativeOpticalFlowMode = true;
+            FeatureStruct(ci->pNext, g_add.opticalFlow, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPTICAL_FLOW_FEATURES_NV, "VK_NV_optical_flow", added)
+                ->opticalFlow = VK_TRUE;
+            AddExt("VK_KHR_format_feature_flags2");
+            AddExt("VK_KHR_synchronization2");
+            FeatureStruct(ci->pNext, g_add.sync2, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES, "VK_KHR_synchronization2", added)
+                ->synchronization2 = VK_TRUE;
+        }
+    }
+    // Extension name pointers into extStore (stable now).
+    size_t s = 0;
+    for (auto& e : g_add.exts)
+        if (!e) e = g_add.extStore[s++].c_str();
+
+    g_add.info = *ci;
+    const void* chain = ci->pNext;
+    for (auto it = added.rbegin(); it != added.rend(); ++it) {
+        (*it)->pNext = static_cast<VkBaseOutStructure*>(const_cast<void*>(chain));
+        chain = *it;
+    }
+    g_add.info.pNext = chain;
+    g_add.info.enabledExtensionCount = static_cast<uint32_t>(g_add.exts.size());
+    g_add.info.ppEnabledExtensionNames = g_add.exts.data();
+    g_add.info.queueCreateInfoCount = static_cast<uint32_t>(g_add.queues.size());
+    g_add.info.pQueueCreateInfos = g_add.queues.data();
+    g_deviceModified = true;
+    std::string q;
+    for (auto& x : g_add.queues) q += Format(" [family %u x%u]", x.queueFamilyIndex, x.queueCount);
+    Log("vkfg: creating the game's device with Streamline's additions: %u extensions (%u the game's), %zu feature structs added, queues%s",
+        g_add.info.enabledExtensionCount, ci->enabledExtensionCount, added.size(), q.c_str());
+    return &g_add.info;
+}
+
+void VkFgAfterCreateDevice(void* device, int result) {
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    if (!g_deviceModified || g_device) return;
+    if (result != VK_SUCCESS || !device) {
+        Log("vkfg: the game's device creation with Streamline's additions failed: %d", result);
+        g_status = Format("not running: device creation failed (%d)", result);
+        g_deviceModified = false;
+        return;
+    }
+    g_device = static_cast<VkDevice>(device);
+    g_vkInfo.device = g_device, g_vkInfo.instance = g_inst, g_vkInfo.physicalDevice = g_phys;
+    sl::Result r = g_sl.setVulkanInfo(g_vkInfo);
+    if (r != sl::Result::eOk) {
+        Log("vkfg: slSetVulkanInfo failed: %d", static_cast<int>(r));
+        g_status = Format("not running: slSetVulkanInfo failed (%d)", static_cast<int>(r));
+        return;
+    }
+    sl::AdapterInfo adapter{};
+    adapter.vkPhysicalDevice = g_phys;
+    r = g_sl.isFeatureSupported(sl::kFeatureDLSS_G, adapter);
+    if (r != sl::Result::eOk) {
+        Log("vkfg: DLSS-G not supported on Vulkan here: %d", static_cast<int>(r));
+        g_status = Format("not running: DLSS-G not supported (%d)", static_cast<int>(r));
+        return;
+    }
+    Feature(sl::kFeatureDLSS_G, g_sl.dlssgSetOptions, "slDLSSGSetOptions");
+    Feature(sl::kFeatureDLSS_G, g_sl.dlssgGetState, "slDLSSGGetState");
+    Feature(sl::kFeatureReflex, g_sl.reflexSetOptions, "slReflexSetOptions");
+    Feature(sl::kFeatureReflex, g_sl.reflexSleep, "slReflexSleep");
+    Feature(sl::kFeatureReflex, g_sl.reflexGetState, "slReflexGetState");
+    Feature(sl::kFeaturePCL, g_sl.pclSetMarker, "slPCLSetMarker");
+    if (!g_sl.pclSetMarker || !g_sl.dlssgSetOptions) {
+        g_status = "not running: Streamline functions missing";
+        return;
+    }
+    if (g_sl.reflexSetOptions) {
+        sl::ReflexOptions o{};
+        o.mode = sl::ReflexMode::eLowLatency;
+        Log("vkfg: Reflex low latency: %d", static_cast<int>(g_sl.reflexSetOptions(o)));
+    }
+    sl::DLSSGOptions off{};
+    off.mode = sl::DLSSGMode::eOff;
+    g_sl.dlssgSetOptions(sl::ViewportHandle(0), off);
+    g_ready = true;
+    g_status = "Streamline set up on the game's device; waiting for its swapchain";
+    Log("vkfg: Streamline set up on the game's Vulkan device %p (graphics queue %u/%u, compute %u/%u, optical flow %u/%u)", device,
+        g_vkInfo.graphicsQueueFamily, g_vkInfo.graphicsQueueIndex, g_vkInfo.computeQueueFamily, g_vkInfo.computeQueueIndex,
+        g_vkInfo.opticalFlowQueueFamily, g_vkInfo.opticalFlowQueueIndex);
+}
+
+}  // namespace rd
+
+// ---------------------------------------------------------------- the wrappers the game gets
+
+namespace {
+
+struct Originals {
+    PFN_vkCreateWin32SurfaceKHR createSurface = nullptr;
+    PFN_vkDestroySurfaceKHR destroySurface = nullptr;
+    PFN_vkCreateSwapchainKHR createSwapchain = nullptr;
+    PFN_vkDestroySwapchainKHR destroySwapchain = nullptr;
+    PFN_vkGetSwapchainImagesKHR getImages = nullptr;
+    PFN_vkAcquireNextImageKHR acquire = nullptr;
+    PFN_vkQueuePresentKHR present = nullptr;
+    PFN_vkDeviceWaitIdle waitIdle = nullptr;
+} o;
+
+std::map<std::string, void*> g_proxies;
+std::mutex g_proxyMutex;
+template <typename T>
+T DeviceProxy(const char* name) {
+    if (!g_ready) return nullptr;
+    std::lock_guard<std::mutex> lock(g_proxyMutex);
+    auto it = g_proxies.find(name);
+    if (it == g_proxies.end()) {
+        void* p = reinterpret_cast<void*>(g_sl.gdpa(g_device, name));
+        rd::Log("vkfg: Streamline's %s: %p", name, p);
+        it = g_proxies.emplace(name, p).first;
+    }
+    return reinterpret_cast<T>(it->second);
+}
+template <typename T>
+T InstanceProxy(const char* name) {
+    return g_slInited ? reinterpret_cast<T>(g_sl.gipa(g_inst, name)) : nullptr;
+}
+
+void Marker(sl::PCLMarker m) {
+    if (g_token && g_sl.pclSetMarker) g_sl.pclSetMarker(m, *g_token);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL W_CreateSurface(VkInstance inst, const VkWin32SurfaceCreateInfoKHR* ci, const VkAllocationCallbacks* a,
+                                               VkSurfaceKHR* out) {
+    if (inst == g_inst)
+        if (auto p = InstanceProxy<PFN_vkCreateWin32SurfaceKHR>("vkCreateWin32SurfaceKHR")) {
+            const VkResult r = p(inst, ci, a, out);
+            rd::Log("vkfg: window surface created through Streamline -> %d", r);
+            return r;
+        }
+    rd::Log("vkfg: window surface created before Streamline started");
+    return o.createSurface(inst, ci, a, out);
+}
+VKAPI_ATTR void VKAPI_CALL W_DestroySurface(VkInstance inst, VkSurfaceKHR s, const VkAllocationCallbacks* a) {
+    if (inst == g_inst)
+        if (auto p = InstanceProxy<PFN_vkDestroySurfaceKHR>("vkDestroySurfaceKHR")) return p(inst, s, a);
+    o.destroySurface(inst, s, a);
+}
+VKAPI_ATTR VkResult VKAPI_CALL W_CreateSwapchain(VkDevice dev, const VkSwapchainCreateInfoKHR* ci, const VkAllocationCallbacks* a,
+                                                 VkSwapchainKHR* out) {
+    if (dev == g_device)
+        if (auto p = DeviceProxy<PFN_vkCreateSwapchainKHR>("vkCreateSwapchainKHR")) {
+            const VkResult r = p(dev, ci, a, out);
+            std::lock_guard<std::recursive_mutex> lock(g_mutex);
+            rd::Log("vkfg: swapchain %ux%u format %d created through Streamline -> %d", ci->imageExtent.width, ci->imageExtent.height,
+                    ci->imageFormat, r);
+            if (r == VK_SUCCESS) g_swapchains.insert(*out), g_status = "running through Streamline (frame generation kept off in stage 1)";
+            return r;
+        }
+    return o.createSwapchain(dev, ci, a, out);
+}
+VKAPI_ATTR void VKAPI_CALL W_DestroySwapchain(VkDevice dev, VkSwapchainKHR sc, const VkAllocationCallbacks* a) {
+    if (dev == g_device)
+        if (auto p = DeviceProxy<PFN_vkDestroySwapchainKHR>("vkDestroySwapchainKHR")) {
+            {
+                std::lock_guard<std::recursive_mutex> lock(g_mutex);
+                g_swapchains.erase(sc);
+            }
+            return p(dev, sc, a);
+        }
+    o.destroySwapchain(dev, sc, a);
+}
+VKAPI_ATTR VkResult VKAPI_CALL W_GetImages(VkDevice dev, VkSwapchainKHR sc, uint32_t* n, VkImage* images) {
+    if (dev == g_device)
+        if (auto p = DeviceProxy<PFN_vkGetSwapchainImagesKHR>("vkGetSwapchainImagesKHR")) return p(dev, sc, n, images);
+    return o.getImages(dev, sc, n, images);
+}
+VKAPI_ATTR VkResult VKAPI_CALL W_Acquire(VkDevice dev, VkSwapchainKHR sc, uint64_t timeout, VkSemaphore sem, VkFence fence, uint32_t* index) {
+    if (dev == g_device)
+        if (auto p = DeviceProxy<PFN_vkAcquireNextImageKHR>("vkAcquireNextImageKHR")) return p(dev, sc, timeout, sem, fence, index);
+    return o.acquire(dev, sc, timeout, sem, fence, index);
+}
+VKAPI_ATTR VkResult VKAPI_CALL W_WaitIdle(VkDevice dev) {
+    if (dev == g_device)
+        if (auto p = DeviceProxy<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")) return p(dev);
+    return o.waitIdle(dev);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL W_Present(VkQueue queue, const VkPresentInfoKHR* info) {
+    bool ours = false;
+    {
+        std::lock_guard<std::recursive_mutex> lock(g_mutex);
+        ours = g_ready && info && info->swapchainCount == 1 && g_swapchains.count(info->pSwapchains[0]);
+        if (ours) {
+            ++g_presents;
+            Marker(sl::PCLMarker::eRenderSubmitEnd);
+            if (g_sl.dlssgGetState && g_presents % 300 == 1) {
+                sl::DLSSGState st{};
+                if (g_sl.dlssgGetState(sl::ViewportHandle(0), st, nullptr) == sl::Result::eOk &&
+                    (st.status != g_state.status || st.numFramesToGenerateMax != g_state.numFramesToGenerateMax || g_presents == 1)) {
+                    sl::ReflexState rs{};
+                    const bool reflex = g_sl.reflexGetState && g_sl.reflexGetState(rs) == sl::Result::eOk;
+                    rd::Log("vkfg: present #%llu: DLSS-G status 0x%x, max generated %u, frames presented %u; Reflex low latency %s",
+                            static_cast<unsigned long long>(g_presents), static_cast<unsigned>(st.status), st.numFramesToGenerateMax,
+                            st.numFramesActuallyPresented, !reflex ? "unknown" : rs.lowLatencyAvailable ? "available" : "NOT available");
+                    g_state = st;
+                }
+            }
+            Marker(sl::PCLMarker::ePresentStart);
+        }
+    }
+    VkResult r;
+    if (ours) {
+        auto p = DeviceProxy<PFN_vkQueuePresentKHR>("vkQueuePresentKHR");
+        r = p ? p(queue, info) : o.present(queue, info);
+    } else {
+        r = o.present(queue, info);
+    }
+    if (!ours) return r;
+    sl::FrameToken* token = nullptr;
+    {
+        std::lock_guard<std::recursive_mutex> lock(g_mutex);
+        Marker(sl::PCLMarker::ePresentEnd);
+        const uint32_t next = g_frame + 1;
+        if (g_sl.getNewFrameToken(token, &next) != sl::Result::eOk || !token) return r;
+        g_token = token, g_frame = next;
+    }
+    if (g_sl.reflexSleep) g_sl.reflexSleep(*token);
+    g_sl.pclSetMarker(sl::PCLMarker::eSimulationStart, *token);
+    g_sl.pclSetMarker(sl::PCLMarker::eSimulationEnd, *token);
+    g_sl.pclSetMarker(sl::PCLMarker::eRenderSubmitStart, *token);
+    return r;
+}
+
+}  // namespace
+
+namespace rd {
+
+// vkGetInstanceProcAddr / vkGetDeviceProcAddr handing out <fn> for <name> to the code at <ret>: the
+// game (RDR2.exe) gets wrappers for the functions Streamline intercepts.
+void* VkFgWrap(const char* name, void* fn, void* ret) {
+    if (!fn || !name || g_mode == 0 || !FromExe(ret)) return fn;
+    struct Entry {
+        const char* name;
+        void** original;
+        void* wrapper;
+    };
+    static const Entry kEntries[] = {
+        {"vkCreateWin32SurfaceKHR", reinterpret_cast<void**>(&o.createSurface), reinterpret_cast<void*>(&W_CreateSurface)},
+        {"vkDestroySurfaceKHR", reinterpret_cast<void**>(&o.destroySurface), reinterpret_cast<void*>(&W_DestroySurface)},
+        {"vkCreateSwapchainKHR", reinterpret_cast<void**>(&o.createSwapchain), reinterpret_cast<void*>(&W_CreateSwapchain)},
+        {"vkDestroySwapchainKHR", reinterpret_cast<void**>(&o.destroySwapchain), reinterpret_cast<void*>(&W_DestroySwapchain)},
+        {"vkGetSwapchainImagesKHR", reinterpret_cast<void**>(&o.getImages), reinterpret_cast<void*>(&W_GetImages)},
+        {"vkAcquireNextImageKHR", reinterpret_cast<void**>(&o.acquire), reinterpret_cast<void*>(&W_Acquire)},
+        {"vkQueuePresentKHR", reinterpret_cast<void**>(&o.present), reinterpret_cast<void*>(&W_Present)},
+        {"vkDeviceWaitIdle", reinterpret_cast<void**>(&o.waitIdle), reinterpret_cast<void*>(&W_WaitIdle)},
+    };
+    for (const Entry& e : kEntries) {
+        if (strcmp(name, e.name) != 0) continue;
+        if (fn == e.wrapper) return fn;
+        std::lock_guard<std::recursive_mutex> lock(g_mutex);
+        if (!*e.original) {
+            *e.original = fn;
+            Log("vkfg: the game gets %s through Streamline", name);
+        } else if (*e.original != fn) {
+            Log("vkfg: %s asked again with a different function (%p, first %p): not wrapped", name, fn, *e.original);
+            return fn;
+        }
+        return e.wrapper;
+    }
+    return fn;
+}
+
+}  // namespace rd
