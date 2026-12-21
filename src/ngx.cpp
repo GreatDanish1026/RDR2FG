@@ -677,7 +677,7 @@ void NgxSeeList(command_list* cl) {
 
 std::string NgxHeadline() {
     std::lock_guard<std::mutex> lock(g_mutex);
-    const uint64_t n = g_evaluates.load();
+    const uint64_t n = g_evaluates.load() + g_vkEvaluates.load();
     if (!g_driverHooked) return "NGX: not hooked yet (driver NGX not loaded)";
     if (!g_hookError.empty()) return "NGX: hook error: " + g_hookError;
     if (!n) return "NGX: hooked, no DLSS call seen yet (DLSS on in the game's settings?)";

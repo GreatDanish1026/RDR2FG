@@ -560,6 +560,7 @@ struct Originals {
     PFN_vkGetSwapchainImagesKHR getImages = nullptr;
     PFN_vkAcquireNextImageKHR acquire = nullptr;
     PFN_vkAcquireNextImage2KHR acquire2 = nullptr;
+    PFN_vkEndCommandBuffer endCmd = nullptr;
     PFN_vkQueuePresentKHR present = nullptr;
     PFN_vkDeviceWaitIdle waitIdle = nullptr;
 } o;
@@ -766,6 +767,12 @@ VKAPI_ATTR VkResult VKAPI_CALL W_Acquire2(VkDevice dev, const VkAcquireNextImage
         }
     return o.acquire2(dev, info, index);
 }
+// The game ends the command buffer it drew the finished scene in (the HUD comes in another one):
+// the HUD-less frame is handed over here, after its render pass.
+VKAPI_ATTR VkResult VKAPI_CALL W_EndCommandBuffer(VkCommandBuffer cmd) {
+    if (const uint64_t view = rd::VkProbeTakeHud(reinterpret_cast<uint64_t>(cmd))) rd::VkFgOnHudless(reinterpret_cast<uint64_t>(cmd), view);
+    return o.endCmd(cmd);
+}
 VKAPI_ATTR VkResult VKAPI_CALL W_WaitIdle(VkDevice dev) {
     if (dev == g_device)
         if (auto p = DeviceProxy<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")) return p(dev);
@@ -838,8 +845,9 @@ bool VkFgWantsHudless() { return g_ready && g_bbWidth && FgMode() != 0 && FgHudl
 // Steady HUD: the back buffer right after the game drew the finished scene into it, before the HUD
 // (vkprobe.cpp finds that point). Streamline copies it there (eOnlyValidNow), for the frame the
 // last DLSS inputs went to.
-void VkFgOnHudless(reshade::api::command_list* cl, uint64_t viewHandle) {
-    reshade::api::device* dev = cl->get_device();
+void VkFgOnHudless(uint64_t cmd, uint64_t viewHandle) {
+    reshade::api::device* dev = VkProbeDevice();
+    if (!dev) return;
     const reshade::api::resource res = dev->get_resource_from_view(reshade::api::resource_view{viewHandle});
     if (!res.handle) return;
     const reshade::api::resource_desc d = dev->get_resource_desc(res);
@@ -863,7 +871,7 @@ void VkFgOnHudless(reshade::api::command_list* cl, uint64_t viewHandle) {
     hud.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     const sl::Extent extent{0, 0, g_bbWidth, g_bbHeight};
     const sl::ResourceTag tag(&hud, sl::kBufferTypeHUDLessColor, sl::ResourceLifecycle::eOnlyValidNow, &extent);
-    const sl::Result r = g_sl.setTagForFrame(*token, sl::ViewportHandle(0), &tag, 1, reinterpret_cast<sl::CommandBuffer*>(cl->get_native()));
+    const sl::Result r = g_sl.setTagForFrame(*token, sl::ViewportHandle(0), &tag, 1, reinterpret_cast<sl::CommandBuffer*>(cmd));
     if (r != sl::Result::eOk) {
         static int logged = 0;
         if (logged++ < 10) Log("vkfg: slSetTagForFrame(HUD-less) failed: %d", static_cast<int>(r));
@@ -987,6 +995,7 @@ void* VkFgWrap(const char* name, void* fn, void* ret) {
         {"vkGetSwapchainImagesKHR", reinterpret_cast<void**>(&o.getImages), reinterpret_cast<void*>(&W_GetImages)},
         {"vkAcquireNextImageKHR", reinterpret_cast<void**>(&o.acquire), reinterpret_cast<void*>(&W_Acquire)},
         {"vkAcquireNextImage2KHR", reinterpret_cast<void**>(&o.acquire2), reinterpret_cast<void*>(&W_Acquire2)},
+        {"vkEndCommandBuffer", reinterpret_cast<void**>(&o.endCmd), reinterpret_cast<void*>(&W_EndCommandBuffer)},
         {"vkQueuePresentKHR", reinterpret_cast<void**>(&o.present), reinterpret_cast<void*>(&W_Present)},
         {"vkDeviceWaitIdle", reinterpret_cast<void**>(&o.waitIdle), reinterpret_cast<void*>(&W_WaitIdle)},
     };

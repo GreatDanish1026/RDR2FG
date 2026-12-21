@@ -678,7 +678,7 @@ bool OnBeginRenderPass(command_list* cl, uint32_t count, const render_pass_rende
             auto it = g_hudPending.find(cl->get_native());
             if (it != g_hudPending.end()) view = it->second, g_hudPending.erase(it), --g_hudPendingCount;
         }
-        if (view) rd::VkFgOnHudless(cl, view);  // outside a render pass here: the previous one has ended
+        if (view) rd::VkFgOnHudless(cl->get_native(), view);  // outside a render pass here: the previous one has ended
     }
     t_rtCmd = cl->get_native(), t_rtView = count ? rts[0].view.handle : 0;
     if (g_capture.load(std::memory_order_relaxed) != 2) return false;
@@ -703,6 +703,23 @@ void OnBindTargets(command_list* cl, uint32_t count, const resource_view* rtvs, 
     s += rd::Format(" depth [%s]", ViewDesc(dev, dsv).c_str());
     Cap("cmd %llx render targets:%s", static_cast<unsigned long long>(cl->get_native()), s.c_str());
 }
+
+}  // namespace
+
+namespace rd {
+uint64_t VkProbeTakeHud(uint64_t cmd) {
+    if (g_hudPendingCount.load(std::memory_order_relaxed) == 0) return 0;
+    std::lock_guard<std::mutex> lock(g_hudMutex);
+    auto it = g_hudPending.find(cmd);
+    if (it == g_hudPending.end()) return 0;
+    const uint64_t v = it->second;
+    g_hudPending.erase(it), --g_hudPendingCount;
+    return v;
+}
+device* VkProbeDevice() { return g_dev; }
+}  // namespace rd
+
+namespace {
 
 // A reused command buffer: a scene draw never followed by a render pass doesn't carry over.
 void OnResetCmd(command_list* cl) {

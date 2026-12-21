@@ -44,7 +44,9 @@ bool ConstantsForDlss(float jx, float jy, uint32_t rw, uint32_t rh, bool reset, 
 bool FgInputsSteady(bool has);
 bool VkFgWantsCamera();
 bool VkFgWantsHudless();
-void VkFgOnHudless(reshade::api::command_list* cl, uint64_t view);
+void VkFgOnHudless(uint64_t cmd, uint64_t view);
+uint64_t VkProbeTakeHud(uint64_t cmd);  // the back buffer view the scene was drawn into on <cmd>, if not yet handed over
+reshade::api::device* VkProbeDevice();
 bool FgHudless();  // the Steady HUD setting
 void VkFgOnDlss(void* cmd, const void* depth, const void* motion, uint32_t rw, uint32_t rh, float jx, float jy, bool reset);
 void PinAndLogCrashes();  // framegen.cpp

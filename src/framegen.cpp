@@ -1940,6 +1940,11 @@ void UnregisterFrameGen() {
 std::string FrameGenHeadline(bool* warn) {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     *warn = false;
+    if (VkProbeOn()) {  // the game on Vulkan: vkfg.cpp
+        const std::string s = VkFgStatus();
+        *warn = s.find("not running") != std::string::npos;
+        return s;
+    }
     if (!g_set.enabled) return g_set.mode != kOff ? ((*warn = true), "Frame generation: restart the game to start it") : "Frame generation off";
     if (!g_ready) return (*warn = true), "Frame generation not running: " + g_status;
     if (!g_upgraded) return (*warn = true), "Frame generation not running: the game's swapchain wasn't handed over";
