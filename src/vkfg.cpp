@@ -73,7 +73,6 @@ sl::VulkanInfo g_vkInfo{};
 bool g_deviceModified = false;
 
 std::set<VkSwapchainKHR> g_swapchains;  // created through Streamline
-std::set<VkSurfaceKHR> g_surfaces;      // created through Streamline
 sl::FrameToken* g_token = nullptr;
 uint32_t g_frame = 0;
 uint64_t g_presents = 0;
@@ -550,42 +549,69 @@ void Marker(sl::PCLMarker m) {
     if (g_token && g_sl.pclSetMarker) g_sl.pclSetMarker(m, *g_token);
 }
 
+// Streamline's vkCreateWin32SurfaceKHR goes through its instance table, which is only set once
+// slSetVulkanInfo has run (after the game's device): called earlier it crashes. So the game's surfaces
+// are made as usual and remembered; at the game's swapchain, Streamline makes a second surface for
+// the same window (that is how it learns the window) and the swapchain is made on that one.
+struct GameSurface {
+    VkInstance inst;
+    VkWin32SurfaceCreateInfoKHR ci;
+    VkSurfaceKHR sl = VK_NULL_HANDLE;  // Streamline's surface for the same window
+};
+std::map<VkSurfaceKHR, GameSurface> g_gameSurfaces;
+
 VKAPI_ATTR VkResult VKAPI_CALL W_CreateSurface(VkInstance inst, const VkWin32SurfaceCreateInfoKHR* ci, const VkAllocationCallbacks* a,
                                                VkSurfaceKHR* out) {
-    if (auto p = InstanceProxy<PFN_vkCreateWin32SurfaceKHR>(inst, "vkCreateWin32SurfaceKHR")) {
-            const VkResult r = p(inst, ci, a, out);
-            rd::Log("vkfg: window surface (instance %p, window %p) created through Streamline -> %d", inst, ci ? ci->hwnd : nullptr, r);
-            std::lock_guard<std::recursive_mutex> lock(g_mutex);
-            if (r == VK_SUCCESS) g_surfaces.insert(*out);
-            return r;
-        }
-    rd::Log("vkfg: window surface created without Streamline (not started)");
-    return o.createSurface(inst, ci, a, out);
+    const VkResult r = o.createSurface(inst, ci, a, out);
+    if (r == VK_SUCCESS && ci && out) {
+        std::lock_guard<std::recursive_mutex> lock(g_mutex);
+        GameSurface g{inst, *ci};
+        g.ci.pNext = nullptr;
+        g_gameSurfaces[*out] = g;
+        rd::Log("vkfg: the game made window surface %p (instance %p, window %p)", reinterpret_cast<void*>(*out), inst, ci->hwnd);
+    }
+    return r;
 }
 VKAPI_ATTR void VKAPI_CALL W_DestroySurface(VkInstance inst, VkSurfaceKHR s, const VkAllocationCallbacks* a) {
-    bool ours = false;
+    VkSurfaceKHR sl = VK_NULL_HANDLE;
     {
         std::lock_guard<std::recursive_mutex> lock(g_mutex);
-        ours = g_surfaces.erase(s) > 0;
+        auto it = g_gameSurfaces.find(s);
+        if (it != g_gameSurfaces.end()) sl = it->second.sl, g_gameSurfaces.erase(it);
     }
-    if (ours)
-        if (auto p = InstanceProxy<PFN_vkDestroySurfaceKHR>(inst, "vkDestroySurfaceKHR")) return p(inst, s, a);
+    if (sl)
+        if (auto p = InstanceProxy<PFN_vkDestroySurfaceKHR>(inst, "vkDestroySurfaceKHR")) p(inst, sl, nullptr);
     o.destroySurface(inst, s, a);
 }
 VKAPI_ATTR VkResult VKAPI_CALL W_CreateSwapchain(VkDevice dev, const VkSwapchainCreateInfoKHR* ci, const VkAllocationCallbacks* a,
                                                  VkSwapchainKHR* out) {
-    if (dev == g_device)
+    if (dev == g_device && ci)
         if (auto p = DeviceProxy<PFN_vkCreateSwapchainKHR>("vkCreateSwapchainKHR")) {
-            bool known;
+            VkSurfaceKHR sl = VK_NULL_HANDLE;
             {
                 std::lock_guard<std::recursive_mutex> lock(g_mutex);
-                known = g_surfaces.count(ci->surface) > 0;
+                auto it = g_gameSurfaces.find(ci->surface);
+                if (it == g_gameSurfaces.end()) {
+                    rd::Log("vkfg: swapchain on a surface the game didn't make through its own calls: made without Streamline");
+                } else if (it->second.inst != g_inst) {
+                    rd::Log("vkfg: swapchain on a surface of another instance (%p, Streamline has %p): made without Streamline", it->second.inst, g_inst);
+                } else {
+                    if (!it->second.sl) {
+                        auto cs = InstanceProxy<PFN_vkCreateWin32SurfaceKHR>(g_inst, "vkCreateWin32SurfaceKHR");
+                        const VkResult r = cs ? cs(g_inst, &it->second.ci, nullptr, &it->second.sl) : VK_ERROR_INITIALIZATION_FAILED;
+                        rd::Log("vkfg: Streamline's surface for window %p -> %d", it->second.ci.hwnd, r);
+                        if (r != VK_SUCCESS) it->second.sl = VK_NULL_HANDLE;
+                    }
+                    sl = it->second.sl;
+                }
             }
-            if (known) {
-                const VkResult r = p(dev, ci, a, out);
+            if (sl) {
+                VkSwapchainCreateInfoKHR c = *ci;
+                c.surface = sl;
+                const VkResult r = p(dev, &c, a, out);
                 std::lock_guard<std::recursive_mutex> lock(g_mutex);
-                rd::Log("vkfg: swapchain %ux%u format %d created through Streamline -> %d", ci->imageExtent.width, ci->imageExtent.height,
-                        ci->imageFormat, r);
+                rd::Log("vkfg: swapchain %ux%u format %d, %u images, created through Streamline -> %d", ci->imageExtent.width,
+                        ci->imageExtent.height, ci->imageFormat, ci->minImageCount, r);
                 if (r == VK_SUCCESS) {
                     g_swapchains.insert(*out);
                     g_status = "running through Streamline (frame generation kept off in stage 1)";
@@ -593,9 +619,8 @@ VKAPI_ATTR VkResult VKAPI_CALL W_CreateSwapchain(VkDevice dev, const VkSwapchain
                 }
                 g_status = rd::Format("not running: Streamline couldn't create the swapchain (%d)", r);
             } else {
-                rd::Log("vkfg: the game's window surface wasn't made through Streamline: swapchain made without it");
                 std::lock_guard<std::recursive_mutex> lock(g_mutex);
-                g_status = "not running: the window surface was made before Streamline started";
+                g_status = "not running: no Streamline surface for the game's window";
             }
         }
     return o.createSwapchain(dev, ci, a, out);
