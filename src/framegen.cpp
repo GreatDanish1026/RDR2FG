@@ -1645,12 +1645,18 @@ bool g_factoryHooked = false;
 void OnInitDevice(device* dev) {
     if (dev->get_api() == device_api::vulkan) {
         static bool logged = false;
-        if (!logged) logged = true, Log("frame generation: the game is on Vulkan: set Graphics API to DirectX 12 and restart");
+        if (!logged) logged = true, Log("frame generation: the game is on Vulkan: the DirectX 12 path stays off");
         std::lock_guard<std::recursive_mutex> lock(g_mutex);
-        if (!g_ready) g_status = "the game is on Vulkan: set Graphics API to DirectX 12 (Graphics > Advanced) and restart";
+        if (!g_ready) g_status = "off: the game is on Vulkan (see the Vulkan line)";
         return;
     }
     if (dev->get_api() != device_api::d3d12) return;
+    // On Vulkan the driver presents through a D3D12 device and DXGI swapchain of its own: not the game's.
+    if (VkProbeOn()) {
+        static bool logged = false;
+        if (!logged) logged = true, Log("frame generation: a D3D12 device while the game is on Vulkan (the driver's): ignored");
+        return;
+    }
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     if (g_factoryHooked || !g_set.enabled) return;
     std::string err;

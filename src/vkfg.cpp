@@ -290,13 +290,23 @@ std::string VkFgStatus() {
     return "Vulkan frame generation (stage 1, frame generation kept off): " + g_status;
 }
 
-// vkGetInstanceProcAddr called by RDR2.exe with its instance (the first one: ScriptHookRDR2 makes another later).
-void VkFgOnInstance(void* instance, void* ret) {
-    if (!instance || g_inst || !FromExe(ret)) return;
+// The game makes several instances at start (the device goes on the last one before it): the newest
+// one RDR2.exe created is the one given to Streamline.
+void VkFgOnCreateInstance(void* instance, void* ret) {
+    if (!instance || !FromExe(ret)) return;
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
-    if (g_inst || g_device) return;
+    if (g_device) return;
     g_inst = static_cast<VkInstance>(instance);
-    Log("vkfg: the game's Vulkan instance %p", instance);
+    Log("vkfg: the game created Vulkan instance %p", instance);
+}
+
+// vkGetInstanceProcAddr called by RDR2.exe with an instance: the first one starts Streamline.
+void VkFgOnInstance(void* instance, void* ret) {
+    if (!instance || g_slTried || !FromExe(ret)) return;
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    if (g_device) return;
+    if (!g_inst) g_inst = static_cast<VkInstance>(instance);
+    Log("vkfg: first Vulkan instance seen from the game: %p", instance);
     // Streamline starts now, before the game makes its window surface: Streamline's surface function
     // records which window the surface belongs to, and its swapchain function needs that.
     if (g_slTried || g_mode == 0) return;
@@ -532,8 +542,8 @@ T DeviceProxy(const char* name) {
     return reinterpret_cast<T>(it->second);
 }
 template <typename T>
-T InstanceProxy(const char* name) {
-    return g_slInited ? reinterpret_cast<T>(g_sl.gipa(g_inst, name)) : nullptr;
+T InstanceProxy(VkInstance inst, const char* name) {
+    return g_slInited ? reinterpret_cast<T>(g_sl.gipa(inst, name)) : nullptr;
 }
 
 void Marker(sl::PCLMarker m) {
@@ -542,15 +552,14 @@ void Marker(sl::PCLMarker m) {
 
 VKAPI_ATTR VkResult VKAPI_CALL W_CreateSurface(VkInstance inst, const VkWin32SurfaceCreateInfoKHR* ci, const VkAllocationCallbacks* a,
                                                VkSurfaceKHR* out) {
-    if (inst == g_inst)
-        if (auto p = InstanceProxy<PFN_vkCreateWin32SurfaceKHR>("vkCreateWin32SurfaceKHR")) {
+    if (auto p = InstanceProxy<PFN_vkCreateWin32SurfaceKHR>(inst, "vkCreateWin32SurfaceKHR")) {
             const VkResult r = p(inst, ci, a, out);
-            rd::Log("vkfg: window surface created through Streamline -> %d", r);
+            rd::Log("vkfg: window surface (instance %p, window %p) created through Streamline -> %d", inst, ci ? ci->hwnd : nullptr, r);
             std::lock_guard<std::recursive_mutex> lock(g_mutex);
             if (r == VK_SUCCESS) g_surfaces.insert(*out);
             return r;
         }
-    rd::Log("vkfg: window surface created before Streamline started");
+    rd::Log("vkfg: window surface created without Streamline (not started)");
     return o.createSurface(inst, ci, a, out);
 }
 VKAPI_ATTR void VKAPI_CALL W_DestroySurface(VkInstance inst, VkSurfaceKHR s, const VkAllocationCallbacks* a) {
@@ -559,8 +568,8 @@ VKAPI_ATTR void VKAPI_CALL W_DestroySurface(VkInstance inst, VkSurfaceKHR s, con
         std::lock_guard<std::recursive_mutex> lock(g_mutex);
         ours = g_surfaces.erase(s) > 0;
     }
-    if (ours && inst == g_inst)
-        if (auto p = InstanceProxy<PFN_vkDestroySurfaceKHR>("vkDestroySurfaceKHR")) return p(inst, s, a);
+    if (ours)
+        if (auto p = InstanceProxy<PFN_vkDestroySurfaceKHR>(inst, "vkDestroySurfaceKHR")) return p(inst, s, a);
     o.destroySurface(inst, s, a);
 }
 VKAPI_ATTR VkResult VKAPI_CALL W_CreateSwapchain(VkDevice dev, const VkSwapchainCreateInfoKHR* ci, const VkAllocationCallbacks* a,
