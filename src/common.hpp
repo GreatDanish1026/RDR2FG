@@ -25,6 +25,7 @@ bool ReadUpload(reshade::api::device* dev, uint64_t buffer, uint64_t offset, siz
 void RegisterVkProbe();  // before InstallNgxHooks: reads the game's API setting
 void UnregisterVkProbe();
 bool VkProbeOn();
+void VkProbeArm();  // capture the next frame
 std::string VkProbeStatus();
 void VkProbeDlss(void* cmd, const std::string& summary);  // the game's DLSS call on Vulkan
 

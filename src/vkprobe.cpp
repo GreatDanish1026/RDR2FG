@@ -234,6 +234,8 @@ VkResult __stdcall D_CreateDevice(void* phys, const VkDevInfo* ci, const void* a
     return r;
 }
 
+void HookProcAddr(HMODULE vk);
+
 void HookLoader(HMODULE vk) {
     if (g_loaderHooked.exchange(true)) return;
     void* ci = reinterpret_cast<void*>(GetProcAddress(vk, "vkCreateInstance"));
@@ -246,6 +248,7 @@ void HookLoader(HMODULE vk) {
         MH_EnableHook(cd) == MH_OK)
         ++ok;
     rd::Log("vk: hooked %d of 2 vulkan-1.dll creation functions", ok);
+    HookProcAddr(vk);
 }
 
 // ---------------------------------------------------------------- memory and descriptor sets
@@ -388,21 +391,63 @@ void HookSet(void* const* targets) {
 const char* kDeviceFns[7] = {"vkAllocateMemory", "vkFreeMemory",       "vkMapMemory",           "vkUnmapMemory",
                              "vkBindBufferMemory", "vkBindBufferMemory2", "vkCmdBindDescriptorSets"};
 
+// The game asks for its device functions after vkCreateDevice returns (at init_device the loader can't
+// give them yet): each one we want is hooked the first time vkGetDeviceProcAddr/vkGetInstanceProcAddr
+// hands it out, before the game can call it.
+std::mutex g_lateMutex;
+bool g_lateHooked[7] = {};
+GetDeviceProcFn o_GetDeviceProcAddr = nullptr, o_GetInstanceProcAddr = nullptr;
+
+void* LateHook(const char* name, void* fn) {
+    if (!fn || !name || !g_vkGame) return fn;
+    for (int i = 0; i < 7; ++i) {
+        if (strcmp(name, kDeviceFns[i]) != 0) continue;
+        std::lock_guard<std::mutex> lock(g_lateMutex);
+        if (g_lateHooked[i]) return fn;
+        if (fn == reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"vulkan-1.dll"), kDeviceFns[i]))) return fn;  // the export: hooked
+        g_lateHooked[i] = true;
+        void* detours[7] = {reinterpret_cast<void*>(&D_Allocate<0>), reinterpret_cast<void*>(&D_Free<0>), reinterpret_cast<void*>(&D_Map<0>),
+                            reinterpret_cast<void*>(&D_Unmap<0>), reinterpret_cast<void*>(&D_Bind<0>), reinterpret_cast<void*>(&D_Bind2<0>),
+                            reinterpret_cast<void*>(&D_BindSets<0>)};
+        void** originals[7] = {reinterpret_cast<void**>(&o_dev[0].alloc), reinterpret_cast<void**>(&o_dev[0].free),
+                               reinterpret_cast<void**>(&o_dev[0].map), reinterpret_cast<void**>(&o_dev[0].unmap),
+                               reinterpret_cast<void**>(&o_dev[0].bind), reinterpret_cast<void**>(&o_dev[0].bind2),
+                               reinterpret_cast<void**>(&o_dev[0].sets)};
+        const bool ok = MH_CreateHook(fn, detours[i], originals[i]) == MH_OK && MH_EnableHook(fn) == MH_OK;
+        rd::Log("vk: %s %s (%p, handed out to the game)", ok ? "hooked" : "couldn't hook", name, fn);
+        return fn;
+    }
+    return fn;
+}
+
+void* __stdcall D_GetDeviceProcAddr(void* dev, const char* name) { return LateHook(name, o_GetDeviceProcAddr(dev, name)); }
+void* __stdcall D_GetInstanceProcAddr(void* inst, const char* name) { return LateHook(name, o_GetInstanceProcAddr(inst, name)); }
+
 void HookDevice(device* dev) {
     if (g_deviceHooked.exchange(true)) return;
     HMODULE vk = GetModuleHandleW(L"vulkan-1.dll");
     auto gdpa = vk ? reinterpret_cast<GetDeviceProcFn>(GetProcAddress(vk, "vkGetDeviceProcAddr")) : nullptr;
     if (!gdpa) return rd::Log("vk: no vkGetDeviceProcAddr: device functions not hooked");
     void* native = reinterpret_cast<void*>(dev->get_native());
-    void* drv[7] = {};
     void* exp[7] = {};
     for (int i = 0; i < 7; ++i) {
-        drv[i] = gdpa(native, kDeviceFns[i]);
         exp[i] = reinterpret_cast<void*>(GetProcAddress(vk, kDeviceFns[i]));
-        if (exp[i] == drv[i]) exp[i] = nullptr;
+        LateHook(kDeviceFns[i], gdpa(native, kDeviceFns[i]));  // usually null this early
     }
-    HookSet<0>(drv);
     HookSet<1>(exp);
+}
+
+void HookProcAddr(HMODULE vk) {
+    void* gd = reinterpret_cast<void*>(GetProcAddress(vk, "vkGetDeviceProcAddr"));
+    void* gi = reinterpret_cast<void*>(GetProcAddress(vk, "vkGetInstanceProcAddr"));
+    int ok = 0;
+    if (gd && MH_CreateHook(gd, reinterpret_cast<void*>(&D_GetDeviceProcAddr), reinterpret_cast<void**>(&o_GetDeviceProcAddr)) == MH_OK &&
+        MH_EnableHook(gd) == MH_OK)
+        ++ok;
+    if (gi && MH_CreateHook(gi, reinterpret_cast<void*>(&D_GetInstanceProcAddr), reinterpret_cast<void**>(&o_GetInstanceProcAddr)) == MH_OK &&
+        MH_EnableHook(gi) == MH_OK)
+        ++ok;
+    rd::Log("vk: hooked %d of 2 vulkan-1.dll proc-address functions", ok);
 }
 
 // ---------------------------------------------------------------- capture
@@ -638,8 +683,14 @@ void OnExecute(command_queue* q, command_list* cl) {
     Cap("submit queue %llx cmd %llx", static_cast<unsigned long long>(q->get_native()), static_cast<unsigned long long>(cl->get_native()));
 }
 
+std::atomic<uint64_t> g_presentCount{0};
+
 void OnPresent(command_queue* q, swapchain* sc, const rect*, const rect*, uint32_t, const rect*) {
     if (sc->get_device()->get_api() != device_api::vulkan) return;
+    const uint64_t n = ++g_presentCount;
+    if (n == 1 || n % 3000 == 0)
+        rd::Log("vk: Present #%llu seen (queue %llx, device %p)", static_cast<unsigned long long>(n), static_cast<unsigned long long>(q->get_native()),
+                reinterpret_cast<void*>(sc->get_device()->get_native()));
     const int state = g_capture.load();
     if (state == 2) {
         Cap("PRESENT queue %llx (end of capture)", static_cast<unsigned long long>(q->get_native()));
@@ -660,12 +711,14 @@ void OnPresent(command_queue* q, swapchain* sc, const rect*, const rect*, uint32
     if (down && !g_keyDown) {
         g_capture = 1;
         g_probeStatus = "Vulkan probe: capturing the next frame";
+        rd::Log("vk: F10 pressed: capturing the next frame");
     }
     g_keyDown = down;
 }
 
 void OnInitDevice(device* dev) {
     if (dev->get_api() != device_api::vulkan) return;
+    if (g_dev) return void(rd::Log("vk: another Vulkan device %p (not the game's renderer: ignored)", reinterpret_cast<void*>(dev->get_native())));
     g_dev = dev;
     rd::Log("vk: ReShade sees the game's Vulkan device %p", reinterpret_cast<void*>(dev->get_native()));
     g_probeStatus = "Vulkan probe: ready, press F10 in game (out of menus) to capture a frame";
@@ -761,6 +814,12 @@ void UnregisterVkProbe() {
 }
 
 bool VkProbeOn() { return g_vkGame; }
+void VkProbeArm() {
+    if (g_capture.load() != 0) return;
+    g_capture = 1;
+    g_probeStatus = "Vulkan probe: capturing the next frame";
+    Log("vk: capture asked from the overlay");
+}
 std::string VkProbeStatus() { return g_probeStatus; }
 
 void VkProbeDlss(void* cmd, const std::string& summary) {
