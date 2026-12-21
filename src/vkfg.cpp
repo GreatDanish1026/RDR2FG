@@ -188,6 +188,7 @@ struct DeviceAdditions {
     VkPhysicalDeviceHostQueryResetFeatures queryReset{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES};
     VkPhysicalDeviceDescriptorIndexingFeatures indexing{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES};
     VkPhysicalDeviceOpticalFlowFeaturesNV opticalFlow{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPTICAL_FLOW_FEATURES_NV};
+    VkPhysicalDevicePrivateDataFeatures privateData{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES};
     VkDeviceCreateInfo info{};
 } g_add;
 
@@ -289,6 +290,23 @@ std::string VkFgStatus() {
     return "Vulkan frame generation (stage 1, frame generation kept off): " + g_status;
 }
 
+// Streamline's frame generation needs Vulkan 1.3 functions (vkCreatePrivateDataSlot); the game asks
+// for 1.1. Its instances are made asking for 1.3 (device functions follow the instance's version).
+VkApplicationInfo g_app{};
+VkInstanceCreateInfo g_instCi{};
+const void* VkFgBeforeCreateInstance(const void* ciIn, void* ret) {
+    const auto* ci = static_cast<const VkInstanceCreateInfo*>(ciIn);
+    if (!ci || g_mode == 0 || g_device || !FromExe(ret)) return ciIn;
+    if (ci->pApplicationInfo && ci->pApplicationInfo->apiVersion >= VK_API_VERSION_1_3) return ciIn;
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    g_app = ci->pApplicationInfo ? *ci->pApplicationInfo : VkApplicationInfo{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    g_app.apiVersion = VK_API_VERSION_1_3;
+    g_instCi = *ci;
+    g_instCi.pApplicationInfo = &g_app;
+    Log("vkfg: the game's Vulkan instance asks for Vulkan 1.3 (Streamline needs it)");
+    return &g_instCi;
+}
+
 // The game makes several instances at start (the device goes on the last one before it): the newest
 // one RDR2.exe created is the one given to Streamline.
 void VkFgOnCreateInstance(void* instance, void* ret) {
@@ -370,6 +388,8 @@ const void* VkFgBeforeCreateDevice(void* phys, const void* ciIn) {
         for (uint32_t k = 0; k < req[i].vkNumFeatures13; ++k)
             if (!EnableFeature(req[i].vkFeatures13[k], ci->pNext, gameExts, added)) unmapped += std::string(" ") + req[i].vkFeatures13[k];
     }
+    // Streamline's swapchain bookkeeping uses private data slots (Vulkan 1.3 core).
+    FeatureStruct(ci->pNext, g_add.privateData, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES, nullptr, added)->privateData = VK_TRUE;
     if (!unmapped.empty()) Log("vkfg: features not enabled (unmapped or not addable):%s", unmapped.c_str());
 
     // Queues: Streamline's graphics and compute queues after the game's in the graphics family (it has 16;

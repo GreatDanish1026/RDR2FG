@@ -35,6 +35,7 @@ void VkFgRegister();
 std::string VkFgStatus();
 void VkFgOnInstance(void* instance, void* ret);
 void VkFgOnCreateInstance(void* instance, void* ret);
+const void* VkFgBeforeCreateInstance(const void* createInfo, void* ret);
 const void* VkFgBeforeCreateDevice(void* phys, const void* createInfo);
 void VkFgAfterCreateDevice(void* device, int result);
 void* VkFgWrap(const char* name, void* fn, void* ret);

@@ -206,7 +206,12 @@ VkResult __stdcall D_CreateInstance(const VkInstInfo* ci, const void* alloc, voi
                 List(ci->extCount, ci->exts).c_str(), Chain(ci->pNext).c_str());
     }
     void* ret = _ReturnAddress();
-    const VkResult r = o_CreateInstance(ci, alloc, out);
+    const VkInstInfo* use = o.first ? static_cast<const VkInstInfo*>(rd::VkFgBeforeCreateInstance(ci, ret)) : ci;
+    VkResult r = o_CreateInstance(use, alloc, out);
+    if (use != ci && r != 0) {
+        rd::Log("vk: vkCreateInstance with Vulkan 1.3 -> %d; trying again as the game asked", r);
+        r = o_CreateInstance(ci, alloc, out);
+    }
     if (o.first && r == 0 && out) rd::VkFgOnCreateInstance(*out, ret);
     if (o.first) rd::Log("vk: vkCreateInstance -> %d, instance %p", r, out ? *out : nullptr);
     return r;
