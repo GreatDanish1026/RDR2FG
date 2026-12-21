@@ -73,6 +73,7 @@ sl::VulkanInfo g_vkInfo{};
 bool g_deviceModified = false;
 
 std::set<VkSwapchainKHR> g_swapchains;  // created through Streamline
+std::set<VkSurfaceKHR> g_surfaces;      // created through Streamline
 sl::FrameToken* g_token = nullptr;
 uint32_t g_frame = 0;
 uint64_t g_presents = 0;
@@ -296,6 +297,14 @@ void VkFgOnInstance(void* instance, void* ret) {
     if (g_inst || g_device) return;
     g_inst = static_cast<VkInstance>(instance);
     Log("vkfg: the game's Vulkan instance %p", instance);
+    // Streamline starts now, before the game makes its window surface: Streamline's surface function
+    // records which window the surface belongs to, and its swapchain function needs that.
+    if (g_slTried || g_mode == 0) return;
+    g_slTried = true;
+    std::string err;
+    g_slInited = StartStreamline(err);
+    g_status = g_slInited ? "Streamline started, waiting for the game's device" : "not running: " + err;
+    if (!g_slInited) Log("vkfg: %s", err.c_str());
 }
 
 // The game's vkCreateDevice: returns the create info to use (with Streamline's additions).
@@ -537,13 +546,20 @@ VKAPI_ATTR VkResult VKAPI_CALL W_CreateSurface(VkInstance inst, const VkWin32Sur
         if (auto p = InstanceProxy<PFN_vkCreateWin32SurfaceKHR>("vkCreateWin32SurfaceKHR")) {
             const VkResult r = p(inst, ci, a, out);
             rd::Log("vkfg: window surface created through Streamline -> %d", r);
+            std::lock_guard<std::recursive_mutex> lock(g_mutex);
+            if (r == VK_SUCCESS) g_surfaces.insert(*out);
             return r;
         }
     rd::Log("vkfg: window surface created before Streamline started");
     return o.createSurface(inst, ci, a, out);
 }
 VKAPI_ATTR void VKAPI_CALL W_DestroySurface(VkInstance inst, VkSurfaceKHR s, const VkAllocationCallbacks* a) {
-    if (inst == g_inst)
+    bool ours = false;
+    {
+        std::lock_guard<std::recursive_mutex> lock(g_mutex);
+        ours = g_surfaces.erase(s) > 0;
+    }
+    if (ours && inst == g_inst)
         if (auto p = InstanceProxy<PFN_vkDestroySurfaceKHR>("vkDestroySurfaceKHR")) return p(inst, s, a);
     o.destroySurface(inst, s, a);
 }
@@ -551,33 +567,51 @@ VKAPI_ATTR VkResult VKAPI_CALL W_CreateSwapchain(VkDevice dev, const VkSwapchain
                                                  VkSwapchainKHR* out) {
     if (dev == g_device)
         if (auto p = DeviceProxy<PFN_vkCreateSwapchainKHR>("vkCreateSwapchainKHR")) {
-            const VkResult r = p(dev, ci, a, out);
-            std::lock_guard<std::recursive_mutex> lock(g_mutex);
-            rd::Log("vkfg: swapchain %ux%u format %d created through Streamline -> %d", ci->imageExtent.width, ci->imageExtent.height,
-                    ci->imageFormat, r);
-            if (r == VK_SUCCESS) g_swapchains.insert(*out), g_status = "running through Streamline (frame generation kept off in stage 1)";
-            return r;
+            bool known;
+            {
+                std::lock_guard<std::recursive_mutex> lock(g_mutex);
+                known = g_surfaces.count(ci->surface) > 0;
+            }
+            if (known) {
+                const VkResult r = p(dev, ci, a, out);
+                std::lock_guard<std::recursive_mutex> lock(g_mutex);
+                rd::Log("vkfg: swapchain %ux%u format %d created through Streamline -> %d", ci->imageExtent.width, ci->imageExtent.height,
+                        ci->imageFormat, r);
+                if (r == VK_SUCCESS) {
+                    g_swapchains.insert(*out);
+                    g_status = "running through Streamline (frame generation kept off in stage 1)";
+                    return r;
+                }
+                g_status = rd::Format("not running: Streamline couldn't create the swapchain (%d)", r);
+            } else {
+                rd::Log("vkfg: the game's window surface wasn't made through Streamline: swapchain made without it");
+                std::lock_guard<std::recursive_mutex> lock(g_mutex);
+                g_status = "not running: the window surface was made before Streamline started";
+            }
         }
     return o.createSwapchain(dev, ci, a, out);
 }
+bool Ours(VkSwapchainKHR sc) {
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    return g_swapchains.count(sc) > 0;
+}
 VKAPI_ATTR void VKAPI_CALL W_DestroySwapchain(VkDevice dev, VkSwapchainKHR sc, const VkAllocationCallbacks* a) {
-    if (dev == g_device)
-        if (auto p = DeviceProxy<PFN_vkDestroySwapchainKHR>("vkDestroySwapchainKHR")) {
-            {
-                std::lock_guard<std::recursive_mutex> lock(g_mutex);
-                g_swapchains.erase(sc);
-            }
-            return p(dev, sc, a);
-        }
+    bool ours;
+    {
+        std::lock_guard<std::recursive_mutex> lock(g_mutex);
+        ours = g_swapchains.erase(sc) > 0;
+    }
+    if (ours && dev == g_device)
+        if (auto p = DeviceProxy<PFN_vkDestroySwapchainKHR>("vkDestroySwapchainKHR")) return p(dev, sc, a);
     o.destroySwapchain(dev, sc, a);
 }
 VKAPI_ATTR VkResult VKAPI_CALL W_GetImages(VkDevice dev, VkSwapchainKHR sc, uint32_t* n, VkImage* images) {
-    if (dev == g_device)
+    if (dev == g_device && Ours(sc))
         if (auto p = DeviceProxy<PFN_vkGetSwapchainImagesKHR>("vkGetSwapchainImagesKHR")) return p(dev, sc, n, images);
     return o.getImages(dev, sc, n, images);
 }
 VKAPI_ATTR VkResult VKAPI_CALL W_Acquire(VkDevice dev, VkSwapchainKHR sc, uint64_t timeout, VkSemaphore sem, VkFence fence, uint32_t* index) {
-    if (dev == g_device)
+    if (dev == g_device && Ours(sc))
         if (auto p = DeviceProxy<PFN_vkAcquireNextImageKHR>("vkAcquireNextImageKHR")) return p(dev, sc, timeout, sem, fence, index);
     return o.acquire(dev, sc, timeout, sem, fence, index);
 }
