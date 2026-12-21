@@ -631,8 +631,9 @@ VKAPI_ATTR VkResult VKAPI_CALL W_CreateSwapchain(VkDevice dev, const VkSwapchain
                 c.surface = sl;
                 const VkResult r = p(dev, &c, a, out);
                 std::lock_guard<std::recursive_mutex> lock(g_mutex);
-                rd::Log("vkfg: swapchain %ux%u format %d, %u images, created through Streamline -> %d", ci->imageExtent.width,
-                        ci->imageExtent.height, ci->imageFormat, ci->minImageCount, r);
+                rd::Log("vkfg: swapchain %p: %ux%u format %d, %u images, old swapchain %p, present mode %d, created through Streamline -> %d",
+                        r == VK_SUCCESS ? reinterpret_cast<void*>(*out) : nullptr, ci->imageExtent.width, ci->imageExtent.height,
+                        ci->imageFormat, ci->minImageCount, reinterpret_cast<void*>(ci->oldSwapchain), ci->presentMode, r);
                 if (r == VK_SUCCESS) {
                     g_swapchains.insert(*out);
                     g_status = "running through Streamline (frame generation kept off in stage 1)";
@@ -662,12 +663,26 @@ VKAPI_ATTR void VKAPI_CALL W_DestroySwapchain(VkDevice dev, VkSwapchainKHR sc, c
 }
 VKAPI_ATTR VkResult VKAPI_CALL W_GetImages(VkDevice dev, VkSwapchainKHR sc, uint32_t* n, VkImage* images) {
     if (dev == g_device && Ours(sc))
-        if (auto p = DeviceProxy<PFN_vkGetSwapchainImagesKHR>("vkGetSwapchainImagesKHR")) return p(dev, sc, n, images);
+        if (auto p = DeviceProxy<PFN_vkGetSwapchainImagesKHR>("vkGetSwapchainImagesKHR")) {
+            const uint32_t asked = n ? *n : 0;
+            const VkResult r = p(dev, sc, n, images);
+            std::string list;
+            if (images && n)
+                for (uint32_t i = 0; i < *n && i < 8; ++i) list += rd::Format(" %p", reinterpret_cast<void*>(images[i]));
+            rd::Log("vkfg: swapchain %p images: %s, room for %u -> %u images%s; result %d", reinterpret_cast<void*>(sc),
+                    images ? "filled" : "count", asked, n ? *n : 0, list.c_str(), r);
+            return r;
+        }
     return o.getImages(dev, sc, n, images);
 }
 VKAPI_ATTR VkResult VKAPI_CALL W_Acquire(VkDevice dev, VkSwapchainKHR sc, uint64_t timeout, VkSemaphore sem, VkFence fence, uint32_t* index) {
     if (dev == g_device && Ours(sc))
-        if (auto p = DeviceProxy<PFN_vkAcquireNextImageKHR>("vkAcquireNextImageKHR")) return p(dev, sc, timeout, sem, fence, index);
+        if (auto p = DeviceProxy<PFN_vkAcquireNextImageKHR>("vkAcquireNextImageKHR")) {
+            const VkResult r = p(dev, sc, timeout, sem, fence, index);
+            static std::atomic<int> logged{0};
+            if (logged++ < 12) rd::Log("vkfg: acquire on swapchain %p -> %d, image %u", reinterpret_cast<void*>(sc), r, index ? *index : 999);
+            return r;
+        }
     return o.acquire(dev, sc, timeout, sem, fence, index);
 }
 VKAPI_ATTR VkResult VKAPI_CALL W_WaitIdle(VkDevice dev) {
