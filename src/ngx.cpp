@@ -541,7 +541,15 @@ NVSDK_NGX_Result D_VkEvaluate(void* cmd, const NVSDK_NGX_Handle* h, const NVSDK_
         last = res;
     }
     rd::VkProbeDlss(cmd, summary);
-    return o_VkEvaluate[K](cmd, h, p, cb);
+    const NVSDK_NGX_Result r = o_VkEvaluate[K](cmd, h, p, cb);
+    if (NVSDK_NGX_SUCCEED(r) && FromGame(_ReturnAddress())) {
+        void* depth = nullptr;
+        void* motion = nullptr;
+        Get(p, NVSDK_NGX_Parameter_Depth, &depth);
+        Get(p, NVSDK_NGX_Parameter_MotionVectors, &motion);
+        rd::VkFgOnDlss(cmd, depth, motion, sw ? sw : w, sh ? sh : h2, jx, jy, reset != 0);
+    }
+    return r;
 }
 
 template <int K>

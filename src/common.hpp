@@ -6,6 +6,9 @@
 #include <string>
 
 struct ID3D12Resource;
+namespace sl {
+struct Constants;
+}
 
 namespace reshade::api {
 struct command_list;
@@ -32,6 +35,15 @@ void VkProbeDlss(void* cmd, const std::string& summary);  // the game's DLSS cal
 // vkfg.cpp (Streamline on Vulkan)
 bool SignedByNvidia(const wchar_t* path);  // framegen.cpp (sl_security.h defines non-inline functions)
 void VkFgRegister();
+int FgMode();  // 0 off, 1-3 = 2x-4x, 4 Dynamic
+int FgReflex();
+const char* FgModeName(int mode);
+const char* FgReflexName(int reflex);
+void CameraSeen(const float* d);
+bool ConstantsForDlss(float jx, float jy, uint32_t rw, uint32_t rh, bool reset, sl::Constants& c, const char** why);
+bool FgInputsSteady(bool has);
+bool VkFgWantsCamera();
+void VkFgOnDlss(void* cmd, const void* depth, const void* motion, uint32_t rw, uint32_t rh, float jx, float jy, bool reset);
 void PinAndLogCrashes();  // framegen.cpp
 std::string VkFgStatus();
 void VkFgOnInstance(void* instance, void* ret);

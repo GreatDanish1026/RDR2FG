@@ -350,6 +350,25 @@ template <int K>
 void __stdcall D_BindSets(void* cmd, uint32_t point, uint64_t layout, uint32_t first, uint32_t count, const uint64_t* sets,
                           uint32_t dynCount, const uint32_t* dyn) {
     Outer o;
+    // Frame generation: the game's camera block, bound in compute passes before its DLSS call
+    // (docs/FINDINGS.md section 13), read from its mapped uniform ring.
+    if (o.first && point == 1 && sets && g_dev && rd::VkFgWantsCamera()) {
+        if (descriptor_tracking* dt = g_dev->get_private_data<descriptor_tracking>()) {
+            thread_local uint64_t lastBuffer = 0, lastOffset = ~0ull;
+            for (uint32_t s = 0; s < count; ++s) {
+                descriptor_heap heap = {0};
+                uint32_t off = 0;
+                g_dev->get_descriptor_heap_offset(descriptor_table{sets[s]}, 0, 0, &heap, &off);
+                if (!heap.handle) continue;
+                const buffer_range r = dt->get_buffer_range(heap, off);
+                if (!r.buffer.handle || r.size < 272 || r.size > 4096) continue;
+                if (r.buffer.handle == lastBuffer && r.offset == lastOffset) continue;
+                lastBuffer = r.buffer.handle, lastOffset = r.offset;
+                const uint8_t* m = Mapped(r.buffer.handle, r.offset, 512);
+                if (m && rd::IsCameraBlock(reinterpret_cast<const float*>(m))) rd::CameraSeen(reinterpret_cast<const float*>(m));
+            }
+        }
+    }
     if (o.first && g_capture.load(std::memory_order_relaxed) == 2 && g_dev && sets) {
         std::string dyns;
         for (uint32_t i = 0; i < dynCount && dyn; ++i) dyns += rd::Format(" %u", dyn[i]);

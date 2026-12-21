@@ -57,6 +57,8 @@ struct SlApi {
     PFun_slReflexGetState* reflexGetState = nullptr;
     PFun_slReflexSleep* reflexSleep = nullptr;
     PFun_slPCLSetMarker* pclSetMarker = nullptr;
+    PFun_slSetTagForFrame* setTagForFrame = nullptr;
+    PFun_slSetConstants* setConstants = nullptr;
     PFN_vkGetDeviceProcAddr gdpa = nullptr;    // Streamline's proxies
     PFN_vkGetInstanceProcAddr gipa = nullptr;
 } g_sl;
@@ -77,6 +79,20 @@ sl::FrameToken* g_token = nullptr;
 uint32_t g_frame = 0;
 uint64_t g_presents = 0;
 sl::DLSSGState g_state{};
+
+// Stage 2: inputs, constants and the DLSS-G mode.
+uint32_t g_bbWidth = 0, g_bbHeight = 0, g_bbFormat = 0;  // the game's swapchain (through Streamline)
+struct Tagged {
+    uint32_t last = UINT32_MAX, previous = UINT32_MAX;
+    bool Has(uint32_t frame) const { return last == frame || previous == frame; }
+    void Set(uint32_t frame) { previous = last, last = frame; }
+} g_inputs;
+uint64_t g_tagged = 0;
+std::map<std::string, uint32_t> g_tagWhy;  // why a DLSS call gave no inputs (counts)
+int g_appliedMode = -1, g_appliedReflex = -1;
+uint32_t g_maxFrames = 1;
+bool g_dynamicSupported = false, g_capsKnown = false, g_fgOn = false;
+std::map<VkImage, VkImageView> g_depthViews;  // depth-only views of the game's depth images
 
 // ---------------------------------------------------------------- helpers
 
@@ -140,7 +156,8 @@ bool StartStreamline(std::string& error) {
     if (!g_sl.mod || !Proc(g_sl.init, "slInit") || !Proc(g_sl.shutdown, "slShutdown") ||
         !Proc(g_sl.requirements, "slGetFeatureRequirements") || !Proc(g_sl.setVulkanInfo, "slSetVulkanInfo") ||
         !Proc(g_sl.isFeatureSupported, "slIsFeatureSupported") || !Proc(g_sl.getFeatureFunction, "slGetFeatureFunction") ||
-        !Proc(g_sl.getNewFrameToken, "slGetNewFrameToken"))
+        !Proc(g_sl.getNewFrameToken, "slGetNewFrameToken") || !Proc(g_sl.setTagForFrame, "slSetTagForFrame") ||
+        !Proc(g_sl.setConstants, "slSetConstants"))
         return error = "sl.interposer.dll couldn't be loaded", false;
     g_sl.gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(GetProcAddress(g_sl.mod, "vkGetDeviceProcAddr"));
     g_sl.gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(g_sl.mod, "vkGetInstanceProcAddr"));
@@ -288,7 +305,7 @@ void VkFgRegister() {
 
 std::string VkFgStatus() {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
-    return "Vulkan frame generation (stage 1, frame generation kept off): " + g_status;
+    return "Vulkan frame generation: " + g_status;
 }
 
 // Streamline's frame generation needs Vulkan 1.3 functions (vkCreatePrivateDataSlot); the game asks
@@ -515,16 +532,12 @@ void VkFgAfterCreateDevice(void* device, int result) {
         g_status = "not running: Streamline functions missing";
         return;
     }
-    if (g_sl.reflexSetOptions) {
-        sl::ReflexOptions o{};
-        o.mode = sl::ReflexMode::eLowLatency;
-        Log("vkfg: Reflex low latency: %d", static_cast<int>(g_sl.reflexSetOptions(o)));
-    }
     sl::DLSSGOptions off{};
     off.mode = sl::DLSSGMode::eOff;
     g_sl.dlssgSetOptions(sl::ViewportHandle(0), off);
     g_ready = true;
     g_status = "Streamline set up on the game's device; waiting for its swapchain";
+    g_appliedMode = -1, g_appliedReflex = -1;
     Log("vkfg: Streamline set up on the game's Vulkan device %p (graphics queue %u/%u, compute %u/%u, optical flow %u/%u)", device,
         g_vkInfo.graphicsQueueFamily, g_vkInfo.graphicsQueueIndex, g_vkInfo.computeQueueFamily, g_vkInfo.computeQueueIndex,
         g_vkInfo.opticalFlowQueueFamily, g_vkInfo.opticalFlowQueueIndex);
@@ -569,6 +582,55 @@ T InstanceProxy(VkInstance inst, const char* name) {
 
 void Marker(sl::PCLMarker m) {
     if (g_token && g_sl.pclSetMarker) g_sl.pclSetMarker(m, *g_token);
+}
+
+void ApplyReflex() {
+    const int want = rd::FgReflex();
+    if (want == g_appliedReflex || !g_sl.reflexSetOptions) return;
+    sl::ReflexOptions o{};
+    o.mode = want == 1 ? sl::ReflexMode::eLowLatencyWithBoost : sl::ReflexMode::eLowLatency;
+    const sl::Result r = g_sl.reflexSetOptions(o);
+    rd::Log("vkfg: %s -> %d", rd::FgReflexName(want), static_cast<int>(r));
+    g_appliedReflex = want;
+}
+
+// Settings' mode (1-3 = 2x-4x, 4 Dynamic) limited to what the GPU can do.
+int EffectiveMode(int mode) {
+    if (mode == 4 && !g_dynamicSupported) return 1;
+    if (mode >= 1 && mode <= 3 && static_cast<uint32_t>(mode) > g_maxFrames) return static_cast<int>(g_maxFrames);
+    return mode;
+}
+
+void SetFrameGeneration(bool on) {
+    if (!g_sl.dlssgSetOptions || !g_bbWidth) return;
+    if (!g_capsKnown && g_sl.dlssgGetState) {
+        sl::DLSSGState st{};
+        if (g_sl.dlssgGetState(sl::ViewportHandle(0), st, nullptr) == sl::Result::eOk) {
+            g_capsKnown = true;
+            g_maxFrames = st.numFramesToGenerateMax ? st.numFramesToGenerateMax : 1;
+            g_dynamicSupported = st.bIsDynamicMFGSupported == sl::Boolean::eTrue;
+            rd::Log("vkfg: up to %u generated frames per rendered frame, Dynamic %s", g_maxFrames,
+                    g_dynamicSupported ? "supported" : "not supported");
+        }
+    }
+    const int mode = on ? EffectiveMode(rd::FgMode()) : 0;
+    if (mode == g_appliedMode) return;
+    sl::DLSSGOptions o{};
+    o.mode = mode == 0 ? sl::DLSSGMode::eOff : mode == 4 ? sl::DLSSGMode::eDynamic : sl::DLSSGMode::eOn;
+    o.numFramesToGenerate = mode >= 1 && mode <= 3 ? static_cast<uint32_t>(mode) : 1;
+    o.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
+    o.colorWidth = g_bbWidth, o.colorHeight = g_bbHeight;
+    o.colorBufferFormat = g_bbFormat;
+    const sl::Result r = g_sl.dlssgSetOptions(sl::ViewportHandle(0), o);
+    static int switches = 0;
+    if (r != sl::Result::eOk) rd::Log("vkfg: slDLSSGSetOptions(%s) failed: %d", rd::FgModeName(mode), static_cast<int>(r));
+    else if (switches++ < 40)
+        rd::Log("vkfg: frame generation %s (swapchain %ux%u format %u)", mode == 0 ? "paused" : rd::FgModeName(mode), g_bbWidth, g_bbHeight,
+                g_bbFormat);
+    g_appliedMode = mode;
+    g_fgOn = mode != 0;
+    g_status = mode == 0 ? "running through Streamline; frame generation paused (no inputs: menu or loading)"
+                         : std::string("frame generation ") + rd::FgModeName(mode);
 }
 
 // Streamline's vkCreateWin32SurfaceKHR goes through its instance table, which is only set once
@@ -637,7 +699,9 @@ VKAPI_ATTR VkResult VKAPI_CALL W_CreateSwapchain(VkDevice dev, const VkSwapchain
                         ci->imageFormat, ci->minImageCount, reinterpret_cast<void*>(ci->oldSwapchain), ci->presentMode, r);
                 if (r == VK_SUCCESS) {
                     g_swapchains.insert(*out);
-                    g_status = "running through Streamline (frame generation kept off in stage 1)";
+                    g_bbWidth = ci->imageExtent.width, g_bbHeight = ci->imageExtent.height, g_bbFormat = ci->imageFormat;
+                    g_appliedMode = -1;
+                    g_status = "running through Streamline";
                     return r;
                 }
                 g_status = rd::Format("not running: Streamline couldn't create the swapchain (%d)", r);
@@ -713,6 +777,14 @@ VKAPI_ATTR VkResult VKAPI_CALL W_Present(VkQueue queue, const VkPresentInfoKHR* 
         if (ours) {
             ++g_presents;
             Marker(sl::PCLMarker::eRenderSubmitEnd);
+            ApplyReflex();
+            SetFrameGeneration(rd::FgMode() != 0 && g_tagged > 0 && rd::FgInputsSteady(g_inputs.Has(g_frame)));
+            if (g_tagged > 0 && g_presents % 6000 == 0) {
+                std::string why;
+                for (const auto& [w, n] : g_tagWhy) why += rd::Format("; %s %u", w.c_str(), n);
+                rd::Log("vkfg: %llu presents, %llu sets of inputs%s", static_cast<unsigned long long>(g_presents),
+                        static_cast<unsigned long long>(g_tagged), why.c_str());
+            }
             if (g_sl.dlssgGetState && g_presents % 300 == 1) {
                 sl::DLSSGState st{};
                 if (g_sl.dlssgGetState(sl::ViewportHandle(0), st, nullptr) == sl::Result::eOk &&
@@ -754,6 +826,86 @@ VKAPI_ATTR VkResult VKAPI_CALL W_Present(VkQueue queue, const VkPresentInfoKHR* 
 }  // namespace
 
 namespace rd {
+
+bool VkFgWantsCamera() { return g_ready && g_bbWidth && FgMode() != 0; }
+
+// The NGX Vulkan resource the game passes (NVSDK_NGX_Resource_VK).
+struct NgxResVk {
+    uint64_t view, image;
+    uint32_t aspect, baseMip, mips, baseLayer, layers;
+    uint32_t format, w, h;
+    uint32_t type;
+    bool rw;
+};
+
+// Right after the game's DLSS call, on its command buffer: the camera constants and the depth and
+// motion vectors for this frame. Streamline copies the two images there (eOnlyValidNow): the game
+// reuses them for the next frame before this one is presented.
+void VkFgOnDlss(void* cmd, const void* depthIn, const void* motionIn, uint32_t rw, uint32_t rh, float jx, float jy, bool reset) {
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    if (!g_ready || !g_bbWidth || FgMode() == 0 || !g_token) return;
+    const auto* depth = static_cast<const NgxResVk*>(depthIn);
+    const auto* motion = static_cast<const NgxResVk*>(motionIn);
+    if (!depth || !motion || depth->type != 0 || motion->type != 0 || !rw || !rh) return void(++g_tagWhy["no depth or motion"]);
+    sl::Constants c{};
+    const char* why = nullptr;
+    if (!ConstantsForDlss(jx, jy, rw, rh, reset, c, &why)) return void(++g_tagWhy[why]);
+    // The frame these inputs are for: the next Present's, or the one after it when that one has its inputs.
+    uint32_t frame = g_frame;
+    if (g_inputs.Has(frame)) frame = g_frame + 1;
+    if (g_inputs.Has(frame)) return void(++g_tagWhy["third set before a Present, skipped"]);
+    if (frame != g_frame) ++g_tagWhy["(given to the next frame)"];
+    sl::FrameToken* token = g_token;
+    if (frame != g_frame && (g_sl.getNewFrameToken(token, &frame) != sl::Result::eOk || !token)) return void(++g_tagWhy["no frame token"]);
+    sl::Result r = g_sl.setConstants(c, *token, sl::ViewportHandle(0));
+    if (r != sl::Result::eOk) {
+        static int logged = 0;
+        if (logged++ < 10) Log("vkfg: slSetConstants failed: %d", static_cast<int>(r));
+        return;
+    }
+    // A depth-only view of the game's depth/stencil image.
+    const VkImage depthImage = reinterpret_cast<VkImage>(depth->image);
+    VkImageView& dv = g_depthViews[depthImage];
+    if (!dv) {
+        static auto create = reinterpret_cast<PFN_vkCreateImageView>(g_sl.gdpa(g_device, "vkCreateImageView"));
+        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vi.image = depthImage;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = static_cast<VkFormat>(depth->format);
+        vi.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+        const VkResult vr = create ? create(g_device, &vi, nullptr, &dv) : VK_ERROR_INITIALIZATION_FAILED;
+        Log("vkfg: depth-only view of the game's depth image %p (format %u, %ux%u) -> %d", reinterpret_cast<void*>(depthImage), depth->format,
+            depth->w, depth->h, vr);
+        if (vr != VK_SUCCESS) dv = VK_NULL_HANDLE;
+    }
+    if (!dv) return void(++g_tagWhy["depth view"]);
+    sl::Resource depthRes(sl::ResourceType::eTex2d, reinterpret_cast<void*>(depth->image), nullptr, reinterpret_cast<void*>(dv),
+                          VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+    depthRes.width = depth->w, depthRes.height = depth->h, depthRes.nativeFormat = depth->format;
+    depthRes.mipLevels = 1, depthRes.arrayLayers = 1, depthRes.flags = 0;
+    depthRes.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    sl::Resource motionRes(sl::ResourceType::eTex2d, reinterpret_cast<void*>(motion->image), nullptr, reinterpret_cast<void*>(motion->view),
+                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    motionRes.width = motion->w, motionRes.height = motion->h, motionRes.nativeFormat = motion->format;
+    motionRes.mipLevels = 1, motionRes.arrayLayers = 1, motionRes.flags = 0;
+    motionRes.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    const sl::Extent extent{0, 0, rw, rh};
+    const sl::Extent bbExtent{0, 0, g_bbWidth, g_bbHeight};
+    const sl::ResourceTag tags[3] = {
+        sl::ResourceTag(&depthRes, sl::kBufferTypeDepth, sl::ResourceLifecycle::eOnlyValidNow, &extent),
+        sl::ResourceTag(&motionRes, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eOnlyValidNow, &extent),
+        sl::ResourceTag(nullptr, sl::kBufferTypeBackbuffer, sl::ResourceLifecycle::eValidUntilPresent, &bbExtent)};
+    r = g_sl.setTagForFrame(*token, sl::ViewportHandle(0), tags, 3, static_cast<sl::CommandBuffer*>(cmd));
+    if (r != sl::Result::eOk) {
+        static int logged = 0;
+        if (logged++ < 10) Log("vkfg: slSetTagForFrame failed: %d", static_cast<int>(r));
+        return void(++g_tagWhy["slSetTagForFrame failed"]);
+    }
+    g_inputs.Set(frame);
+    if (++g_tagged == 1)
+        Log("vkfg: first frame tagged (render %ux%u, depth format %u, motion format %u, frame %u, presents %llu)", rw, rh, depth->format,
+            motion->format, frame, static_cast<unsigned long long>(g_presents));
+}
 
 // The game's device is Vulkan 1.1 when its instance was made before this add-on loaded: Vulkan 1.3
 // core names (vkCreatePrivateDataSlot, vkCmdPipelineBarrier2, ...) give nothing there. Streamline

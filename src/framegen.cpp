@@ -1796,6 +1796,60 @@ void HelpMarker(const char* text) {
 
 void PinAndLogCrashes() { PinAndLogCrashesImpl(); }
 
+// ---------------------------------------------------------------- shared with vkfg.cpp (the game on Vulkan)
+
+int FgMode() { return g_set.mode; }
+int FgReflex() { return g_set.reflex; }
+const char* FgModeName(int mode) { return mode >= kOff && mode < kModeCount ? kModeNames[mode] : "?"; }
+const char* FgReflexName(int r) { return kReflexNames[r == 1 ? 1 : 0]; }
+
+// A camera block the game bound (vkprobe.cpp's descriptor-set hook), for the jitter match.
+void CameraSeen(const float* d) {
+    Camera cam;
+    memcpy(cam.d, d, kCameraBytes);
+    cam.present = g_presents;
+    ++g_cameraReads;
+    std::lock_guard<std::mutex> lock(g_camMutex);
+    if (!g_cameras.empty() && memcmp(g_cameras.back().d, cam.d, kCameraBytes) == 0) return;
+    g_cameras.push_back(cam);
+    if (g_cameras.size() > 16) g_cameras.erase(g_cameras.begin());
+    if (!g_cameraLogged) {
+        g_cameraLogged = true;
+        Log("vkfg: camera block seen: position %.2f %.2f %.2f, projection %.4f %.4f, jitter %.6f %.6f", cam.d[kPos], cam.d[kPos + 1],
+            cam.d[kPos + 2], cam.d[kProj], cam.d[kProj + 5], cam.d[kProj + 8], cam.d[kProj + 9]);
+    }
+}
+
+// Streamline's constants for a DLSS call (its jitter picks the camera); false with <why> when there is none.
+bool ConstantsForDlss(float jx, float jy, uint32_t rw, uint32_t rh, bool reset, sl::Constants& c, const char** why) {
+    Camera cam;
+    if (!FindCamera(jx, jy, rw, rh, &cam)) {
+        static int logged = 0;
+        if (logged++ < 3) {
+            std::string js;
+            {
+                std::lock_guard<std::mutex> lock(g_camMutex);
+                for (const Camera& k : g_cameras) js += Format(" %.6f,%.6f", k.d[kProj + 8], k.d[kProj + 9]);
+            }
+            Log("vkfg: no camera for DLSS jitter %.4f,%.4f px (clip %.6f,%.6f); cameras held:%s", jx, jy, -2 * jx / rw, 2 * jy / rh,
+                js.empty() ? " none" : js.c_str());
+        }
+        *why = "no camera for this jitter";
+        return false;
+    }
+    if (!BuildConstants(cam, jx, jy, rw, rh, reset, c)) {
+        *why = "camera matrices";
+        return false;
+    }
+    return true;
+}
+
+// Once per Present: whether frame generation should run (the same pause and resume rule as on D3D12).
+bool FgInputsSteady(bool has) {
+    ++g_presents;
+    return InputsSteady(has);
+}
+
 void FrameGenOnDlss(command_list* cl, ID3D12Resource* depth, ID3D12Resource* motion, uint32_t rw, uint32_t rh, float jx, float jy,
                     bool reset) {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
