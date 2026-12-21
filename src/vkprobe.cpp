@@ -620,7 +620,7 @@ void OnInitPipeline(device* dev, pipeline_layout, uint32_t count, const pipeline
 void OnDestroyPipeline(device* dev, pipeline pipe) {
     if (dev->get_api() != device_api::vulkan) return;
     std::lock_guard<std::mutex> lock(g_pipeMutex);
-    g_pipeNames.erase(pipe.handle), g_pipeHashes.erase(pipe.handle);
+    g_pipeNames.erase(pipe.handle), g_pipeHashes.erase(pipe.handle), g_scenePipes.erase(pipe.handle);
 }
 
 void OnBindPipeline(command_list* cl, pipeline_stage stages, pipeline pipe) {
@@ -866,18 +866,28 @@ void OnDestroyDevice(device* dev) {
 
 // ---------------------------------------------------------------- setup
 
-bool GameOnVulkan() {
+// The game's Graphics API: from its settings (system.xml); without them (first start, settings
+// deleted), from how ReShade was loaded: as its Vulkan layer (ReShade64.dll) or as dxgi.dll.
+bool GameOnVulkan(const char** source) {
+    *source = "the game's settings";
     PWSTR docs = nullptr;
-    if (FAILED(SHGetKnownFolderPath(FOLDERID_Documents, 0, nullptr, &docs))) return false;
-    const std::wstring path = std::wstring(docs) + L"\\Rockstar Games\\Red Dead Redemption 2\\Settings\\system.xml";
+    std::string s;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Documents, 0, nullptr, &docs))) {
+        const std::wstring path = std::wstring(docs) + L"\\Rockstar Games\\Red Dead Redemption 2\\Settings\\system.xml";
+        if (FILE* f = _wfopen(path.c_str(), L"rb")) {
+            s.assign(1 << 16, '\0');
+            s.resize(fread(&s[0], 1, s.size(), f));
+            fclose(f);
+        }
+    }
     CoTaskMemFree(docs);
-    FILE* f = _wfopen(path.c_str(), L"rb");
-    if (!f) return false;
-    std::string s(1 << 16, '\0');
-    s.resize(fread(&s[0], 1, s.size(), f));
-    fclose(f);
-    const size_t a = s.find("<API>");
-    return a != std::string::npos && s.find("Vulkan", a) < s.find("</API>", a);
+    const size_t a = s.find("<API>"), e = a == std::string::npos ? a : s.find("</API>", a);
+    if (a != std::string::npos && e != std::string::npos) return s.find("Vulkan", a) < e;
+    *source = "ReShade's Vulkan layer (the game's settings weren't readable)";
+    HMODULE layer = GetModuleHandleW(L"ReShade64.dll");
+    if (layer && GetProcAddress(layer, "ReShadeRegisterAddon")) return true;
+    rd::Log("vk: the game's settings (system.xml) weren't readable and ReShade isn't its Vulkan layer: DirectX 12 assumed");
+    return false;
 }
 
 struct UnicodeStr {
@@ -901,10 +911,11 @@ VOID CALLBACK OnDll(ULONG reason, const DllNote* d, void*) {
 namespace rd {
 
 void RegisterVkProbe() {
-    g_vkGame = GameOnVulkan();
+    const char* source = "";
+    g_vkGame = GameOnVulkan(&source);
     if (!g_vkGame) return;
     reshade::get_config_value(nullptr, RD_PRODUCT, "VulkanCapture", g_captureOn);
-    Log("vk: the game's settings say Vulkan%s", g_captureOn ? ": frame capture on (F10)" : "");
+    Log("vk: the game is on Vulkan (from %s)%s", source, g_captureOn ? ": frame capture on (F10)" : "");
     VkFgRegister();
     MH_Initialize();  // InstallNgxHooks, next, accepts MinHook already initialised
     if (HMODULE vk = GetModuleHandleW(L"vulkan-1.dll")) {

@@ -73,6 +73,7 @@ VkPhysicalDevice g_phys = VK_NULL_HANDLE;
 VkDevice g_device = VK_NULL_HANDLE;
 sl::VulkanInfo g_vkInfo{};
 bool g_deviceModified = false;
+bool g_deviceTried = false;  // Streamline's additions went to a device once: never to another one
 
 std::set<VkSwapchainKHR> g_swapchains;  // created through Streamline
 sl::FrameToken* g_token = nullptr;
@@ -92,10 +93,23 @@ std::map<std::string, uint32_t> g_tagWhy;  // why a DLSS call gave no inputs (co
 int g_appliedMode = -1, g_appliedReflex = -1;
 uint32_t g_maxFrames = 1;
 bool g_dynamicSupported = false, g_capsKnown = false, g_fgOn = false;
-std::map<VkImage, VkImageView> g_depthViews;
+// Depth-only views of the game's depth images; dropped when the game destroys the image (W_DestroyImage),
+// and made again when the image's format or size changes.
+struct DepthView {
+    VkImageView view = VK_NULL_HANDLE;
+    uint32_t format = 0, w = 0, h = 0;
+};
+std::map<VkImage, DepthView> g_depthViews;
 Tagged g_hudFrames;                        // frames given a HUD-less frame
 uint64_t g_hudTagged = 0;
-std::map<std::string, uint32_t> g_hudWhy;  // depth-only views of the game's depth images
+std::map<std::string, uint32_t> g_hudWhy;  // why a scene draw gave no HUD-less frame (counts)
+
+// The layout the back buffer is left in by the render pass the scene was drawn in (its final layout),
+// for the HUD-less tag: render pass -> final layout of the last subpass's first colour attachment,
+// and command buffer -> the render pass begun last on it.
+std::mutex g_passMutex;
+std::map<VkRenderPass, VkImageLayout> g_passLayout;
+std::map<VkCommandBuffer, VkRenderPass> g_cmdPass;  // depth-only views of the game's depth images
 
 // ---------------------------------------------------------------- helpers
 
@@ -341,7 +355,7 @@ void VkFgOnInstance(void* instance, void* ret) {
 // The game's vkCreateDevice: returns the create info to use (with Streamline's additions).
 const void* VkFgBeforeCreateDevice(void* phys, const void* ciIn) {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
-    if (g_device || g_deviceModified || g_mode == 0) return ciIn;
+    if (g_device || g_deviceModified || g_deviceTried || g_mode == 0) return ciIn;
     if (!g_slTried) {
         g_slTried = true;
         if (!g_inst) {
@@ -355,6 +369,9 @@ const void* VkFgBeforeCreateDevice(void* phys, const void* ciIn) {
         if (!g_slInited) Log("vkfg: %s", err.c_str());
     }
     if (!g_slInited) return ciIn;
+    // The first device after the instance is the game's; if it can't take Streamline, later ones (such
+    // as ScriptHookRDR2's) don't get it either.
+    g_deviceTried = true;
     const auto* ci = static_cast<const VkDeviceCreateInfo*>(ciIn);
     g_phys = static_cast<VkPhysicalDevice>(phys);
 
@@ -544,6 +561,11 @@ struct Originals {
     PFN_vkAcquireNextImageKHR acquire = nullptr;
     PFN_vkAcquireNextImage2KHR acquire2 = nullptr;
     PFN_vkEndCommandBuffer endCmd = nullptr;
+    PFN_vkDestroyImage destroyImage = nullptr;
+    PFN_vkCreateRenderPass createPass = nullptr;
+    PFN_vkCreateRenderPass2 createPass2 = nullptr, createPass2KHR = nullptr;
+    PFN_vkCmdBeginRenderPass beginPass = nullptr;
+    PFN_vkCmdBeginRenderPass2 beginPass2 = nullptr, beginPass2KHR = nullptr;
     PFN_vkQueuePresentKHR present = nullptr;
     PFN_vkDeviceWaitIdle waitIdle = nullptr;
 } o;
@@ -749,6 +771,70 @@ VKAPI_ATTR VkResult VKAPI_CALL W_EndCommandBuffer(VkCommandBuffer cmd) {
     if (const uint64_t view = rd::VkProbeTakeHud(reinterpret_cast<uint64_t>(cmd))) rd::VkFgOnHudless(reinterpret_cast<uint64_t>(cmd), view);
     return o.endCmd(cmd);
 }
+// The game destroying a depth image: the view made of it goes too.
+VKAPI_ATTR void VKAPI_CALL W_DestroyImage(VkDevice dev, VkImage img, const VkAllocationCallbacks* a) {
+    if (dev == g_device && img) {
+        VkImageView v = VK_NULL_HANDLE;
+        {
+            std::lock_guard<std::recursive_mutex> lock(g_mutex);
+            auto it = g_depthViews.find(img);
+            if (it != g_depthViews.end()) v = it->second.view, g_depthViews.erase(it);
+        }
+        if (v)
+            if (auto d = DeviceProxy<PFN_vkDestroyImageView>("vkDestroyImageView")) d(dev, v, nullptr);
+    }
+    o.destroyImage(dev, img, a);
+}
+
+void RecordPass(VkRenderPass pass, VkImageLayout layout) {
+    std::lock_guard<std::mutex> lock(g_passMutex);
+    g_passLayout[pass] = layout;
+}
+VKAPI_ATTR VkResult VKAPI_CALL W_CreatePass(VkDevice dev, const VkRenderPassCreateInfo* ci, const VkAllocationCallbacks* a, VkRenderPass* out) {
+    const VkResult r = o.createPass(dev, ci, a, out);
+    if (r == VK_SUCCESS && ci && out && ci->subpassCount && ci->pSubpasses) {
+        const VkSubpassDescription& sp = ci->pSubpasses[ci->subpassCount - 1];
+        if (sp.colorAttachmentCount && sp.pColorAttachments && sp.pColorAttachments[0].attachment < ci->attachmentCount)
+            RecordPass(*out, ci->pAttachments[sp.pColorAttachments[0].attachment].finalLayout);
+    }
+    return r;
+}
+VkResult CreatePass2(PFN_vkCreateRenderPass2 fn, VkDevice dev, const VkRenderPassCreateInfo2* ci, const VkAllocationCallbacks* a,
+                     VkRenderPass* out) {
+    const VkResult r = fn(dev, ci, a, out);
+    if (r == VK_SUCCESS && ci && out && ci->subpassCount && ci->pSubpasses) {
+        const VkSubpassDescription2& sp = ci->pSubpasses[ci->subpassCount - 1];
+        if (sp.colorAttachmentCount && sp.pColorAttachments && sp.pColorAttachments[0].attachment < ci->attachmentCount)
+            RecordPass(*out, ci->pAttachments[sp.pColorAttachments[0].attachment].finalLayout);
+    }
+    return r;
+}
+VKAPI_ATTR VkResult VKAPI_CALL W_CreatePass2(VkDevice dev, const VkRenderPassCreateInfo2* ci, const VkAllocationCallbacks* a, VkRenderPass* out) {
+    return CreatePass2(o.createPass2, dev, ci, a, out);
+}
+VKAPI_ATTR VkResult VKAPI_CALL W_CreatePass2KHR(VkDevice dev, const VkRenderPassCreateInfo2* ci, const VkAllocationCallbacks* a,
+                                                VkRenderPass* out) {
+    return CreatePass2(o.createPass2KHR, dev, ci, a, out);
+}
+// The render pass is noted after the call: a HUD-less frame handed over as this one begins (vkprobe.cpp,
+// from ReShade's begin_render_pass event inside the call) still sees the previous one.
+void NotePass(VkCommandBuffer cmd, VkRenderPass pass) {
+    std::lock_guard<std::mutex> lock(g_passMutex);
+    g_cmdPass[cmd] = pass;
+}
+VKAPI_ATTR void VKAPI_CALL W_BeginPass(VkCommandBuffer cmd, const VkRenderPassBeginInfo* bi, VkSubpassContents c) {
+    o.beginPass(cmd, bi, c);
+    if (bi) NotePass(cmd, bi->renderPass);
+}
+VKAPI_ATTR void VKAPI_CALL W_BeginPass2(VkCommandBuffer cmd, const VkRenderPassBeginInfo* bi, const VkSubpassBeginInfo* sb) {
+    o.beginPass2(cmd, bi, sb);
+    if (bi) NotePass(cmd, bi->renderPass);
+}
+VKAPI_ATTR void VKAPI_CALL W_BeginPass2KHR(VkCommandBuffer cmd, const VkRenderPassBeginInfo* bi, const VkSubpassBeginInfo* sb) {
+    o.beginPass2KHR(cmd, bi, sb);
+    if (bi) NotePass(cmd, bi->renderPass);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL W_WaitIdle(VkDevice dev) {
     if (dev == g_device)
         if (auto p = DeviceProxy<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")) return p(dev);
@@ -840,8 +926,24 @@ void VkFgOnHudless(uint64_t cmd, uint64_t viewHandle) {
     if (g_hudFrames.Has(frame)) return void(++g_hudWhy["second scene draw in a frame"]);
     sl::FrameToken* token = g_token;
     if (frame != g_frame && (g_sl.getNewFrameToken(token, &frame) != sl::Result::eOk || !token)) return void(++g_hudWhy["no frame token"]);
-    sl::Resource hud(sl::ResourceType::eTex2d, reinterpret_cast<void*>(res.handle), nullptr, reinterpret_cast<void*>(viewHandle),
-                     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    // The back buffer is in the final layout of the render pass the scene was drawn in.
+    VkImageLayout layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    bool known = false;
+    {
+        std::lock_guard<std::mutex> lock2(g_passMutex);
+        auto c = g_cmdPass.find(reinterpret_cast<VkCommandBuffer>(cmd));
+        if (c != g_cmdPass.end()) {
+            auto l = g_passLayout.find(c->second);
+            if (l != g_passLayout.end()) layout = l->second, known = true;
+        }
+    }
+    static bool layoutLogged = false;
+    if (!layoutLogged) {
+        layoutLogged = true;
+        Log("vkfg: the scene's render pass leaves the back buffer in layout %d%s", static_cast<int>(layout),
+            known ? "" : " (render pass not seen: assumed colour attachment)");
+    }
+    sl::Resource hud(sl::ResourceType::eTex2d, reinterpret_cast<void*>(res.handle), nullptr, reinterpret_cast<void*>(viewHandle), layout);
     hud.width = g_bbWidth, hud.height = g_bbHeight, hud.nativeFormat = g_bbFormat;
     hud.mipLevels = 1, hud.arrayLayers = 1, hud.flags = 0;
     hud.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -893,8 +995,16 @@ void VkFgOnDlss(void* cmd, const void* depthIn, const void* motionIn, uint32_t r
     }
     // A depth-only view of the game's depth/stencil image.
     const VkImage depthImage = reinterpret_cast<VkImage>(depth->image);
-    VkImageView& dv = g_depthViews[depthImage];
+    DepthView& entry = g_depthViews[depthImage];
+    if (entry.view && (entry.format != depth->format || entry.w != depth->w || entry.h != depth->h)) {
+        // A new image under a handle we didn't see destroyed: the old view is left (it may still be in use).
+        Log("vkfg: the game's depth image %p changed (format %u %ux%u): new view", reinterpret_cast<void*>(depthImage), depth->format, depth->w,
+            depth->h);
+        entry = DepthView{};
+    }
+    VkImageView& dv = entry.view;
     if (!dv) {
+        entry.format = depth->format, entry.w = depth->w, entry.h = depth->h;
         static auto create = reinterpret_cast<PFN_vkCreateImageView>(g_sl.gdpa(g_device, "vkCreateImageView"));
         VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
         vi.image = depthImage;
@@ -972,6 +1082,13 @@ void* VkFgWrap(const char* name, void* fn, void* ret) {
         {"vkAcquireNextImageKHR", reinterpret_cast<void**>(&o.acquire), reinterpret_cast<void*>(&W_Acquire)},
         {"vkAcquireNextImage2KHR", reinterpret_cast<void**>(&o.acquire2), reinterpret_cast<void*>(&W_Acquire2)},
         {"vkEndCommandBuffer", reinterpret_cast<void**>(&o.endCmd), reinterpret_cast<void*>(&W_EndCommandBuffer)},
+        {"vkDestroyImage", reinterpret_cast<void**>(&o.destroyImage), reinterpret_cast<void*>(&W_DestroyImage)},
+        {"vkCreateRenderPass", reinterpret_cast<void**>(&o.createPass), reinterpret_cast<void*>(&W_CreatePass)},
+        {"vkCreateRenderPass2", reinterpret_cast<void**>(&o.createPass2), reinterpret_cast<void*>(&W_CreatePass2)},
+        {"vkCreateRenderPass2KHR", reinterpret_cast<void**>(&o.createPass2KHR), reinterpret_cast<void*>(&W_CreatePass2KHR)},
+        {"vkCmdBeginRenderPass", reinterpret_cast<void**>(&o.beginPass), reinterpret_cast<void*>(&W_BeginPass)},
+        {"vkCmdBeginRenderPass2", reinterpret_cast<void**>(&o.beginPass2), reinterpret_cast<void*>(&W_BeginPass2)},
+        {"vkCmdBeginRenderPass2KHR", reinterpret_cast<void**>(&o.beginPass2KHR), reinterpret_cast<void*>(&W_BeginPass2KHR)},
         {"vkQueuePresentKHR", reinterpret_cast<void**>(&o.present), reinterpret_cast<void*>(&W_Present)},
         {"vkDeviceWaitIdle", reinterpret_cast<void**>(&o.waitIdle), reinterpret_cast<void*>(&W_WaitIdle)},
     };
