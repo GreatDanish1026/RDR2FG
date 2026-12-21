@@ -164,6 +164,7 @@ bool StartStreamline(std::string& error) {
     pref.engineVersion = "RAGE";
     pref.projectId = kProjectId;
     pref.renderAPI = sl::RenderAPI::eVulkan;
+    rd::PinAndLogCrashes();
     rd::Log("vkfg: slInit (Vulkan)");
     const sl::Result r = g_sl.init(pref, sl::kSDKVersion);
     if (r != sl::Result::eOk) return error = "slInit failed (" + std::to_string(static_cast<int>(r)) + ")", false;

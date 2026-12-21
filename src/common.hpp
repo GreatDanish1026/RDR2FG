@@ -32,6 +32,7 @@ void VkProbeDlss(void* cmd, const std::string& summary);  // the game's DLSS cal
 // vkfg.cpp (Streamline on Vulkan)
 bool SignedByNvidia(const wchar_t* path);  // framegen.cpp (sl_security.h defines non-inline functions)
 void VkFgRegister();
+void PinAndLogCrashes();  // framegen.cpp
 std::string VkFgStatus();
 void VkFgOnInstance(void* instance, void* ret);
 void VkFgOnCreateInstance(void* instance, void* ret);

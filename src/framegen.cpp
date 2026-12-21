@@ -1508,6 +1508,15 @@ void Feature(sl::Feature f, T*& fn, const char* name) {
     if (!fn) Log("frame generation: %s not available", name);
 }
 
+// For vkfg.cpp: never unload this add-on (Streamline keeps pointers into it) and log crashes.
+void PinAndLogCrashesImpl() {
+    HMODULE self = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                       reinterpret_cast<LPCWSTR>(&PinAndLogCrashesImpl), &self);
+    if (!g_veh) g_veh = AddVectoredExceptionHandler(1, &OnException);
+    g_diag = true;
+}
+
 bool InitStreamline(ID3D12Device* device, std::string& error) {
     // Streamline keeps pointers into this add-on (its log callback, the Present hooks): never unload it.
     HMODULE self = nullptr;
@@ -1785,6 +1794,8 @@ void HelpMarker(const char* text) {
 
 }  // namespace
 
+void PinAndLogCrashes() { PinAndLogCrashesImpl(); }
+
 void FrameGenOnDlss(command_list* cl, ID3D12Resource* depth, ID3D12Resource* motion, uint32_t rw, uint32_t rh, float jx, float jy,
                     bool reset) {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
@@ -1826,6 +1837,10 @@ void RegisterFrameGen() {
     reshade::get_config_value(nullptr, RD_PRODUCT, "ReflexMode", g_set.reflex);
     if (g_set.reflex < 0 || g_set.reflex > 1) g_set.reflex = 0;
     g_set.enabled = g_set.mode != kOff;
+    if (VkProbeOn()) {  // the game is on Vulkan: vkfg.cpp does frame generation, the DirectX 12 path stays off
+        g_status = "off: the game is on Vulkan (see the Vulkan line)";
+        return;
+    }
     if (g_set.enabled) {
         Log("frame generation: DLSS %s", kModeNames[g_set.mode]);
         HoldWindow();
