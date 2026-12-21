@@ -39,6 +39,7 @@ const void* VkFgBeforeCreateInstance(const void* createInfo, void* ret);
 const void* VkFgBeforeCreateDevice(void* phys, const void* createInfo);
 void VkFgAfterCreateDevice(void* device, int result);
 void* VkFgWrap(const char* name, void* fn, void* ret);
+void* VkFgCoreFallback(const char* name, void* fn, void* ret, void* (*lookup)(void* h, const char* n), void* handle);
 
 // ngx.cpp
 void InstallNgxHooks();  // add-on load: watches for _nvngx.dll (the driver's NGX)

@@ -389,7 +389,7 @@ const void* VkFgBeforeCreateDevice(void* phys, const void* ciIn) {
             if (!EnableFeature(req[i].vkFeatures13[k], ci->pNext, gameExts, added)) unmapped += std::string(" ") + req[i].vkFeatures13[k];
     }
     // Streamline's swapchain bookkeeping uses private data slots (Vulkan 1.3 core).
-    FeatureStruct(ci->pNext, g_add.privateData, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES, nullptr, added)->privateData = VK_TRUE;
+    FeatureStruct(ci->pNext, g_add.privateData, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES, "VK_EXT_private_data", added)->privateData = VK_TRUE;
     if (!unmapped.empty()) Log("vkfg: features not enabled (unmapped or not addable):%s", unmapped.c_str());
 
     // Queues: Streamline's graphics and compute queues after the game's in the graphics family (it has 16;
@@ -724,6 +724,25 @@ VKAPI_ATTR VkResult VKAPI_CALL W_Present(VkQueue queue, const VkPresentInfoKHR* 
 }  // namespace
 
 namespace rd {
+
+// The game's device is Vulkan 1.1 when its instance was made before this add-on loaded: Vulkan 1.3
+// core names (vkCreatePrivateDataSlot, vkCmdPipelineBarrier2, ...) give nothing there. Streamline
+// asks for those, so it gets the extension's function (same signature) when the extension is on.
+void* VkFgCoreFallback(const char* name, void* fn, void* ret, void* (*lookup)(void* h, const char* n), void* handle) {
+    if (fn || !name || !lookup || g_mode == 0 || FromExe(ret) || strncmp(name, "vk", 2) != 0) return fn;
+    const size_t n = strlen(name);
+    if (n > 3 && (strcmp(name + n - 3, "KHR") == 0 || strcmp(name + n - 3, "EXT") == 0)) return fn;
+    for (const char* suffix : {"KHR", "EXT"}) {
+        const std::string alt = std::string(name) + suffix;
+        if (void* f = lookup(handle, alt.c_str())) {
+            static std::set<std::string> logged;
+            std::lock_guard<std::recursive_mutex> lock(g_mutex);
+            if (logged.insert(name).second) Log("vkfg: %s isn't on the game's Vulkan 1.1 device: Streamline gets %s", name, alt.c_str());
+            return f;
+        }
+    }
+    return fn;
+}
 
 // vkGetInstanceProcAddr / vkGetDeviceProcAddr handing out <fn> for <name> to the code at <ret>: the
 // game (RDR2.exe) gets wrappers for the functions Streamline intercepts.

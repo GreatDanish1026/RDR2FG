@@ -438,12 +438,15 @@ void* LateHook(const char* name, void* fn) {
 
 void* __stdcall D_GetDeviceProcAddr(void* dev, const char* name) {
     void* ret = _ReturnAddress();
-    return rd::VkFgWrap(name, LateHook(name, o_GetDeviceProcAddr(dev, name)), ret);
+    void* fn = rd::VkFgCoreFallback(name, o_GetDeviceProcAddr(dev, name), ret, [](void* h, const char* n) { return o_GetDeviceProcAddr(h, n); }, dev);
+    return rd::VkFgWrap(name, LateHook(name, fn), ret);
 }
 void* __stdcall D_GetInstanceProcAddr(void* inst, const char* name) {
     void* ret = _ReturnAddress();
     rd::VkFgOnInstance(inst, ret);
-    return rd::VkFgWrap(name, LateHook(name, o_GetInstanceProcAddr(inst, name)), ret);
+    void* fn = inst ? rd::VkFgCoreFallback(name, o_GetInstanceProcAddr(inst, name), ret, [](void* h, const char* n) { return o_GetInstanceProcAddr(h, n); }, inst)
+                    : o_GetInstanceProcAddr(inst, name);
+    return rd::VkFgWrap(name, LateHook(name, fn), ret);
 }
 
 void HookDevice(device* dev) {
